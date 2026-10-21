@@ -1,0 +1,63 @@
+# Campus Numérique 1.4.0 — déploiement Render
+
+## Avant de déployer
+
+Le projet peut démarrer sur l’offre gratuite Render avec `render.yaml`, Gunicorn et HTTPS. Cette configuration est destinée aux essais et à la démonstration. Elle utilise `/tmp/vagabond_city`, car le plan gratuit ne permet pas de disque persistant.
+
+**Limite majeure : les fichiers locaux du plan gratuit sont éphémères.** La base SQLite, les inscriptions, les messages, les fichiers téléversés et les abonnements aux notifications peuvent disparaître lorsque Render redémarre, redéploie ou met le service en veille. Render documente cette limite dans [sa documentation des services gratuits](https://render.com/docs/free). Pour un véritable lancement public avec des données utilisateurs, il faut migrer la base vers un stockage externe durable et adapter le stockage des fichiers. Ne promets pas à tes utilisateurs que leurs données sont conservées tant que cette migration n’est pas faite.
+
+## Déploiement avec GitHub
+
+1. Décompresse l’archive de la version finale, puis envoie les fichiers du projet dans ton dépôt GitHub.
+2. Dans Render, crée ou ouvre le Web Service relié à ce dépôt. Vérifie que la commande de build est `pip install -r requirements.txt` et la commande de démarrage `gunicorn app:app --bind 0.0.0.0:$PORT --workers 2 --timeout 120`.
+3. Dans **Environment**, vérifie ces valeurs :
+   - `VAGABOND_DATA_DIR` = `/tmp/vagabond_city/data`
+   - `VAGABOND_DB` = `/tmp/vagabond_city/data/vagabond_city.sqlite3`
+   - `VAGABOND_UPLOADS_DIR` = `/tmp/vagabond_city/uploads`
+   - `VAGABOND_HTTPS` = `1`
+   - `VAGABOND_PRIVATE_ACCESS` = `0` pour que le site soit public
+   - `VAGABOND_SECRET_KEY` = une clé secrète unique et longue ; ne la publie jamais
+   - `VAGABOND_OWNER_REGISTRATION_PIN` = le PIN de création du propriétaire (version 1.4.0 : au moins 10 caractères/chiffres, configuré uniquement dans Render). Des valeurs courantes comme `0209` sont refusées.
+4. Vérifie qu’aucun disque configuré avec `/var/data` ne reste dans le fichier Blueprint. Le `render.yaml` inclus correspond au plan gratuit.
+5. Lance **Manual Deploy → Deploy latest commit**, puis vérifie les Logs. Le service doit répondre en HTTPS.
+6. Connecte-toi au compte propriétaire existant et vérifie la console de gestion, les inscriptions, la messagerie et les notifications. Teste ensuite un compte étudiant séparé.
+
+## Activer les notifications hors application
+
+Les notifications dans le site restent utilisables sans configuration supplémentaire. Pour que les notifications arrivent quand le site n’est pas ouvert, suis les instructions dans `NOTIFICATIONS_WEB_PUSH.md` : générer les clés localement avec `python generate_vapid_keys.py`, ajouter les variables VAPID dans Render, redéployer, puis activer les notifications depuis la page **Notifications**. L’autorisation est donnée séparément par chaque personne sur chaque appareil.
+
+## Sécurité et exploitation
+
+- Ne pousse jamais les clés privées, `.env`, une base réelle, `data/` ou `uploads/` sur GitHub.
+- Vérifie les rôles et permissions côté serveur, et teste chaque rôle (propriétaire, administrateur délégué, enseignant/tuteur, étudiant).
+- Les suppressions importantes sont définitives dans plusieurs écrans : garde des sauvegardes contrôlées avant de lancer une vraie activité.
+- Les notifications push sont envoyées au mieux ; les notifications internes restent la source de référence si le service Push est indisponible ou si l’utilisateur refuse l’autorisation.
+- L’activation Web Push ne corrige pas la perte des données causée par le système de fichiers éphémère de l’offre gratuite.
+
+
+## Première création du propriétaire
+
+Tant que le compte propriétaire n’existe pas, l’option apparaît sur la page **Inscription**. Pour l’activer, définis le PIN voulu dans **Render → Environment → `VAGABOND_OWNER_REGISTRATION_PIN`**, enregistre puis redéploie. La version 1.4.0 accepte un PIN d’au moins 10 caractères/chiffres, mais un code numérique fixe est moins robuste qu’une clé aléatoire. Utilise le même PIN dans le formulaire. Après la création du propriétaire, remplace-le par une valeur plus forte si la sécurité publique est prioritaire. Si la variable est vide ou absente, l’option reste visible mais le serveur refuse de créer ce compte. N’utilise jamais un code facile à deviner.
+
+## Suivi d’inscription et sessions
+
+Le demandeur peut consulter `/suivi-inscription` avec son identifiant et son mot de passe. Cette vérification ne crée pas de session et n’accorde pas accès au campus. Les comptes approuvés peuvent ensuite utiliser la page de connexion. Chaque compte ne conserve qu’une session active ; toute nouvelle connexion remplace la précédente et chaque session expire après cinq minutes d’inactivité. Les sondages de fond ne prolongent pas la session ; un salon de tutorat en direct maintient l’accès jusqu’à l’échéance réservée, nécessaire pour les séances de plusieurs heures. Sur un ordinateur ou un navigateur partagé, déconnecte-toi manuellement après usage : le lien public ne transmet pas les cookies de session, mais un même profil de navigateur déjà connecté conserve son cookie tant qu’il est valide.
+
+
+## Fonctions médias et salons de séance (version 1.4.0)
+
+Les séances payantes incluent maintenant un salon privé par session, des messages et pièces jointes images/vidéos, un contrôle a posteriori du propriétaire et un export CSV du journal et des échanges. Les fichiers en attente de contrôle ne sont pas bloqués : les participants concernés peuvent les voir pendant la séance ; le propriétaire peut leur ajouter un label de certification ou les refuser.
+
+Les nouveaux médias privés ne doivent pas être exposés par une URL publique directe ; les routes de lecture vérifient l’identité et la participation. Les photos et vidéos téléchargées restent soumises aux limites de taille et d’extension définies dans le code.
+
+Le lancement en production reste suspendu jusqu’aux tests complets et jusqu’à la mise en place d’un stockage durable. L’offre Render gratuite avec `/tmp` ne permet pas de garantir la conservation des comptes, messages, justificatifs de paiement ou documents d’identité.
+
+
+## Séances temporisées — version 1.5.0
+
+- Le tuteur accepte la séance ; l’heure de fin et l’expiration des ressources sont écrites en base. La fermeture du salon est appliquée côté serveur sur chaque action protégée et sur les lectures du fil, pas seulement par un minuteur visuel.
+- L’élève voit le mini-cours, l’évaluation et le devoir à la fin du créneau. Les réponses attendues et explications apparaissent à l’élève après qu’il a soumis les réponses.
+- Le seuil par défaut est de cinq questions d’évaluation, réglable par le propriétaire entre 1 et 20 ; le devoir impose un minimum de dix questions complètes (le propriétaire peut augmenter le seuil jusqu’à 50).
+- Pour chaque question, une réponse attendue et une explication sont obligatoires. La correction est préparée par le tuteur ; une correction automatique ou une notation indépendante n’est pas revendiquée.
+- Un appel audio vocal utilise WebRTC avec STUN public ; certains réseaux nécessitent un relais TURN. Aucun serveur TURN payant ou credentials TURN ne sont inclus.
+- Ne pas activer le mode commercial avec de vrais fonds tant que la base et les médias ne sont pas dans un stockage durable. Le stockage temporaire `/tmp` sur l’offre gratuite de Render ne garantit pas la conservation de la caisse ou des dossiers.

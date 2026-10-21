@@ -1,0 +1,15 @@
+{
+  "id": "/",
+  "name": "Campus Numérique",
+  "short_name": "Campus Num.",
+  "description": "Plateforme académique Campus Numérique : apprendre, pratiquer et progresser ensemble.",
+  "lang": "fr",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f6f8fc",
+  "theme_color": "#1c3b70",
+  "icons": [
+    { "src": "/static/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

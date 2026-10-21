@@ -1,0 +1,176 @@
+# Journal des versions — Campus Numérique
+
+## 1.5.0 — Séances de tutorat temporisées et verrouillage pédagogique (2026-10-21)
+- Le démarrage d’une séance crée côté serveur l’heure de début, la fin calculée selon la durée réservée et l’expiration des ressources de l’élève 72 heures après la fin du créneau.
+- À l’échéance, le serveur retire au tuteur l’accès au salon en direct, ferme l’envoi des messages et des médias, arrête les signaux d’appel WebRTC et rend visibles à l’élève le mini-cours, l’évaluation et le devoir qui ont été préparés.
+- Le mini-cours de séance doit comporter des objectifs précis et au moins 120 caractères de contenu ; une entrée de journal par le tuteur et une intervention du tuteur dans le salon sont également requises.
+- Un devoir publié doit contenir au moins 10 questions complètes, chacune avec réponse attendue et explication. Une évaluation publiée est requise ; son seuil est réglable par le propriétaire (5 questions par défaut). Les seuils sont configurables dans Gestion commerciale, avec plancher de 10 questions pour le devoir.
+- Le paiement automatique reste bloqué tant que les exigences pédagogiques ne sont pas satisfaites, même lorsque les deux parties répondent Oui. Le dossier est alors mis en litige et le propriétaire ne peut pas forcer le paiement tant que les conditions sont manquantes ; le remboursement reste possible.
+- Les élèves et tuteurs doivent déclarer la fin de séance et confirmer Oui/Non. Le campus les redirige vers une confirmation sans réponse avant de permettre la navigation interne. Une réponse contradictoire laisse les jetons en caisse jusqu’à décision ; les confirmations et décisions sont consignées dans le journal.
+- Ajout de journalisation des cours préparés, des devoirs/évaluations et des soumissions. L’élève peut consulter le corrigé préparé après soumission. Les historiques du salon et les journaux restent conservés pour audit.
+- Ajout de la conversation asynchrone du salon (sondage temps réel), d’un contrôle de durée, et d’un appel vocal audio WebRTC entre élève et tuteur pendant le créneau en direct. La voix nécessite HTTPS et peut nécessiter un serveur TURN selon les réseaux ; aucun TURN géré n’est inclus.
+- Le délai de session unique est maintenant une expiration après cinq minutes d’inactivité, afin de permettre les séances de plusieurs heures. Dans un salon de tutorat en direct, la présence est prolongée jusqu’à la fin de la durée programmée ; un second appareil connecté remplace toujours l’ancienne session du compte.
+- La gestion du propriétaire affiche aussi les séances en cours et les exigences manquantes avant toute décision de paiement.
+- Tests ciblés ajoutés pour la barrière pédagogique et l’analyse des questions. Les tests d’intégration ne sont pas exécutables dans l’environnement de préparation, car Flask n’y est pas installé et le réseau ne permet pas d’obtenir les dépendances.
+
+## Version 1.4.0 — Salons de tutorat, médias et journal exportable (2026-10-21)
+
+- Ajout d’un salon privé propre à chaque séance de tutorat payante. Élève et tuteur peuvent échanger des messages, joindre des photos d’exercices et des vidéos courtes pendant les statuts de séance compatibles.
+- Ajout d’un examen a posteriori par le propriétaire des pièces jointes de séance. Les médias ne sont pas bloqués pendant le travail ; une certification affiche un motif/label du propriétaire et un refus masque le média aux autres participants tout en préservant la trace de contrôle.
+- Ajout d’un export CSV du journal pédagogique et du fil d’échanges, avec horodatages, sujet, activités, acquis, devoirs, prochaines étapes et références de pièces jointes.
+- Les entrées du journal recensent les thèmes étudiés, exercices, acquis, devoirs, incidents et prochaines étapes. La fin de séance demeure soumise aux règles de journal et aux confirmations des deux participants.
+- Conservation des parcours de cours avec vidéo de présentation requise, aperçu du contenu et du prix avant achat, ainsi que du circuit de certification du propriétaire avant publication commerciale.
+- Le stockage des fichiers de séance reste protégé par contrôle d’accès côté serveur, et les événements importants sont tracés.
+- La configuration de déploiement est maintenue pour l’offre gratuite Render. Aucune action de déploiement ou publication sur GitHub n’a été effectuée.
+
+### Contrôles
+
+- Compilation Python : passée.
+- Analyse syntaxique Jinja de 83 gabarits : passée.
+- Vérification des références de routes : à refaire après la dernière mise à jour documentaire (voir rapport).
+- Schéma SQL : tests statiques à refaire avec les nouvelles tables des salons de séance.
+- Les tests d’intégration Flask n’ont pas pu être exécutés dans l’environnement de préparation, où Flask était absent et l’accès réseau à PyPI indisponible.
+
+---
+
+## Version 1.0.2 — Admission, jugement et lecteurs intégrés (2026-10-21)
+
+- Le formulaire conserve la case de création du propriétaire tant que le rôle n’est pas occupé ; le PIN demandé est configuré dans Render, jamais dans le code source. La valeur demandée est documentée comme une configuration de lancement, avec avertissement qu’elle est faible et doit être remplacée après initialisation.
+- L’assistant d’admission accepte automatiquement uniquement les inscriptions publiques Étudiant/Tuteur dont les champs sont valides. Les rôles propriétaire et administrateur ne sont jamais accordés par l’inscription publique. L’acceptation ne connecte pas l’utilisateur automatiquement.
+- Le statut de demande se consulte avec le seul identifiant sur `/suivi-inscription`, sans session de campus, cours, messages ni espace de gestion. Recherche limitée par adresse IP.
+- Les signalements ne sont plus proposés ou acceptés contre les messages du propriétaire. Les anciens signalements visant le propriétaire sont neutralisés au démarrage.
+- Nouvelle section de jugement réservée au propriétaire : ouverture possible après au moins cinq signalements humains recevables provenant d’au moins trois personnes ; les motifs sont copiés dans le dossier afin de rester disponibles si le message original est supprimé ; la personne convoquée peut répondre ; la décision n’est jamais automatique.
+- Aperçus de modération pour cours, leçons, devoirs, quiz, compétitions, groupes, demandes de groupe, profils de tuteur, liens média et documents uploadés. Lecteurs intégrés pour PDF, images, audio, vidéo, texte/CSV, DOCX, XLSX et extraction textuelle des présentations PPTX ; formats bureautiques anciens restent téléchargeables. Les tableaux XLSX sont assainis avant affichage.
+- Le catalogue des laboratoires est étendu à dix domaines (quatre existants et six nouveaux), dix expériences supplémentaires par domaine, soit cent modules numériques additionnels. Les calculs refusent les valeurs non finies et les valeurs numériques extrêmes ; aucun code arbitraire n’est exécuté par ces nouveaux modules.
+- Ajout de `target_user_id` aux signalements et migration des signalements existants pour conserver la cible même après suppression du contenu. Les motifs sont figés dans les dossiers de jugement.
+- Contrôles statiques : `py_compile` réussi, 72 gabarits Jinja analysés sans erreur, deux blocs SQL initialisés dans SQLite mémoire, 100 calculs d’expérience échantillonnés, toutes les références `url_for` résolues. Les tests d’intégration Flask n’ont pas pu être exécutés dans l’environnement de préparation faute de Flask installé.
+
+**Limite persistante de l’offre gratuite :** `/tmp` est éphémère. La base, les comptes, les messages et fichiers peuvent disparaître après un redémarrage ou un redéploiement.
+
+---
+
+## 0.8.6 — Notifications prioritaires, actualités, annonces et espaces de travail
+
+- Centre d’actions de gestion priorisé en tête du tableau de bord, actualisé sans rechargement de page toutes les 5 secondes.
+- Notifications temporaires et compteur de messages non lus conservés avec interrogation toutes les 5 secondes.
+- Le propriétaire reçoit des notifications pour les demandes de compte, de cours/ressources/évaluations, de profil de tuteur, de jetons, de groupes, de signalements et de création d’espaces de travail.
+- Flux d’actualités du monde en carrousel visuel sur l’accueil, le tableau de bord et maintenant la console d’administration, avec attribution aux sources et liens HTTPS. Les flux se rafraîchissent toutes les 5 minutes afin d’éviter des requêtes inutiles.
+- Annonces générales avec épinglage, date d’expiration facultative et notifications envoyées aux membres approuvés.
+- Espaces de travail temporaires élève–tuteur : code aléatoire, invitations privées, dépôt de ressources temporaires, présence du tuteur et suppression des fichiers/salon à la fermeture ou à l’expiration. La supervision propriétaire/administrateur montre des métadonnées et commandes de fermeture, pas le contenu privé des échanges.
+- Laboratoire virtuel de chimie : de 2 à 6 solutions ajoutables/supprimables, presets de neutralisation/dilution, bilans regroupés par espèce, dilution graphique, estimation idéale simplifiée du pH, carnet et export CSV. Il ne remplace pas un protocole expérimental réel.
+- Contraste sombre des objectifs du cours et rafraîchissement du graphique de chimie lors d’un changement de thème.
+- Les modifications d’une évaluation rattachée à un cours déjà publié re-déclenchent la validation et notifient le propriétaire.
+- Le bloc de lancement Flask a été déplacé à la fin du fichier pour que toutes les routes supplémentaires soient enregistrées même lors d’un lancement direct avec `python app.py`.
+- Références d’interface et de pédagogie : documentation Flask-WTF sur CSRF, flux d’actualités RSS d’éditeurs, WCAG sur le contraste, PhET pour l’exploration scientifique interactive.
+
+**Vérification :** `py_compile`, compilation des 62 gabarits Jinja, `node --check` sur 28 scripts intégrés, contrôle des références `url_for` et initialisation SQLite réussis. Les tests applicatifs Flask ne sont pas exécutables dans l’environnement de production de l’archive de travail car Flask n’y est pas installé ; lancer `python -m unittest discover -s tests -v` sur l’environnement du déploiement avant mise en production.
+
+# Journal des modifications
+
+## Version 1.0.1 — Correctifs de propriété, suivi et sessions sécurisées (2026-10-21)
+
+- L’option « Créer le compte propriétaire du campus » reste visible tant que le rôle propriétaire n’est pas attribué. La création reste protégée : le serveur exige `VAGABOND_OWNER_REGISTRATION_PIN` configuré dans Render avec au moins 10 caractères/chiffres ; des valeurs courantes comme `0209` sont refusées. N’inscris pas le PIN dans le dépôt. Si elle manque ou est trop faible, la page explique comment l’activer au lieu de masquer l’option.
+- Ajout d’une page publique `/suivi-inscription` qui permet au demandeur de consulter l’état de sa demande avec son identifiant et son mot de passe, sans ouvrir de session ni donner accès au campus.
+- Après une inscription en attente, l’utilisateur est redirigé vers le suivi. Une demande acceptée lui propose ensuite de se connecter.
+- Un seul jeton de session actif est conservé par compte : toute nouvelle connexion remplace les connexions précédentes.
+- Déconnexion forcée après cinq minutes à partir de la connexion, même si l’utilisateur reste actif. La règle est contrôlée côté serveur et un minuteur côté navigateur redirige vers la connexion.
+- Renforcement des cookies de session (`HttpOnly`, `SameSite=Lax`, nom dédié), désactivation du cache des pages authentifiées et en-têtes `Referrer-Policy`, `X-Content-Type-Options` et `X-Frame-Options`.
+- Les URL partagées ne contiennent pas d’identifiants de session. Une session dépend du cookie privé du navigateur ; un lien ouvert sur un autre navigateur/appareil ne connecte pas l’expéditeur. En revanche, un navigateur partagé où l’expéditeur est encore connecté reste le même profil : le délai de cinq minutes limite cette exposition.
+- Tests d’intégration ajoutés pour le suivi sans authentification, l’option propriétaire lorsque la clé est absente, le remplacement de session et l’expiration après cinq minutes.
+
+**Vérification :** compilation syntaxique Python effectuée. Les tests Flask d’intégration n’ont pas pu être exécutés dans l’environnement de préparation, car Flask n’y est pas installé et l’accès réseau nécessaire à son installation est indisponible. Lancer `python -m unittest discover -s tests -v` après installation de `requirements.txt`.
+
+
+## 0.8.4 — Permissions fines, CSRF robuste et laboratoires scientifiques
+- Correction du flux AJAX de chat : récupération d’un jeton CSRF frais, transmission par en-tête `X-CSRFToken`, réponses JSON explicites et prévention de pages HTML périmées par le cache.
+- Ajout du rôle administrateur délégué sous contrôle du propriétaire, avec matrice de permissions par fonctionnalité et restrictions côté serveur pour les actions sensibles.
+- Inscription propriétaire protégée par une clé de lancement `0209` par défaut ; elle peut être surchargée par la variable d’environnement `VAGABOND_OWNER_REGISTRATION_PIN`. L’option propriétaire disparaît une fois le poste attribué.
+- Menus verticaux adaptés aux rôles, accès directs aux devoirs, compétitions, ressources et modération selon les autorisations.
+- Notifications toast temporaires, compteurs de messages non lus et restauration prudente de la position de défilement après soumission.
+- Laboratoire de mathématiques : graphe de fonctions, échantillonnage, dérivée et intégrale numériques, recherche approchée de racines, export CSV.
+- Laboratoire de physique : trajectoire de projectile, oscillateur harmonique et réseaux de résistances, avec graphiques.
+- Laboratoire Python en navigateur via Pyodide, calcul NumPy et graphiques Matplotlib exportables.
+- Inspirations d’interface et de calcul vérifiées dans les documentations officielles de Flask-WTF, Desmos, Plotly, SymPy et Bootstrap.
+- Limite de vérification : les contrôles statiques peuvent être exécutés localement, mais les tests d’intégration Flask nécessitent l’installation des dépendances du projet et restent à exécuter avant mise en production.
+
+## 0.8.3 — Chat UX, dark-mode contrast and owner sign-out
+- Added a persistent, CSRF-protected sign-out button in the global header for owner/admin accounts.
+- Redesigned the general and direct message screens around a bounded, scrollable message timeline and a composer directly underneath.
+- Added quick emoji insertion, keyboard send (Enter) and newline (Shift+Enter), and a message length counter.
+- Collapsed message-reporting controls behind per-message details to reduce clutter.
+- Added a broad dark-mode contrast pass for cards, tables, forms, chips, admin panels, status labels and chat surfaces.
+- Added responsive layouts and focus indicators for the new controls.
+
+## 0.8.2 — Console de supervision et accès rapides
+- Ajout d’un suivi de présence côté serveur par signaux périodiques, avec délai d’expiration et zone du site assainie.
+- Ajout d’un écran d’administration dédié à la supervision, actualisé toutes les 6 secondes : sessions actives, activité récente, messages des dernières 24 heures, alertes et échecs de connexion.
+- Ajout de filtres pour les personnes en ligne et le journal d’audit.
+- Ajout d’un menu de gestion rapide vers la surveillance, le chat général, les messages individuels et la modération.
+- Les rôles propriétaire et administrateur arrivent maintenant sur le centre de gestion plutôt que sur le fil de cours étudiant.
+- Le contenu des cours et des messages privés n’est pas exposé dans l’écran de supervision.
+
+## Historique des versions
+
+## 0.5.0 — Studio de cours, laboratoires et confort
+- Ajout du masquage réversible des cours dans le catalogue public et d'une page « Mes cours ».
+- Studio de création structuré : fiche pédagogique, leçons, ressources, association de documents aux leçons, quiz et accès aux laboratoires.
+- Aperçus intégrés : PDF natif, DOCX via Mammoth + DOMPurify, première feuille XLSX, images, texte/code et vidéos MP4/WebM/OGG.
+- Laboratoires interactifs de mathématiques et physique, en complément du laboratoire Python.
+- Constructeur de compétitions avec questions, bonne réponse, points, explication, score et correction finale.
+- Mode nuit mémorisé dans le navigateur, menu de navigation compact et badges de messages/notifications actualisés toutes les 30 secondes.
+- Augmentation de la limite applicative d’envoi à 300 Mo pour les ressources vidéo ; les limites de l’hébergeur peuvent être inférieures.
+
+## 0.4.0
+- Préparation au déploiement web, lecteur vidéo de cours et outils de modération du propriétaire.
+
+## 0.6.0 — 2026-10-20
+- Correctif SQL du parcours de quiz (suppression de la référence invalide q.quiz_id).
+- Création idempotente d’une auto-évaluation de repérage pour chaque cours sans quiz existant. Ces quiz sont des bases à enrichir par les tuteurs, pas des examens de maîtrise complets.
+- Contraste du mode nuit renforcé pour les panneaux, formulaires, tableaux et textes secondaires.
+- Chat général actualisé par polling léger, défilement automatique, notifications navigateur configurables et contrôle de fermeture réservé au propriétaire.
+- Système d’évaluation des tuteurs, catalogue d’articles ajoutables par le propriétaire, niveaux et badges XP visibles, bannissement temporaire configurable avec protection du propriétaire.
+- Élections publiques « professeur de la semaine » et « meilleur élève » avec un vote par compte.
+- Classement des groupes par activité observable (messages et documents partagés).
+- Notifications en base de données pour les messages généraux et privés, avec actualisation périodique rapide.
+
+
+## 0.7.0 — 2026-10-20
+- Chaque cours disposant d’un contenu publié reçoit une évaluation formative de trois QCM adaptés à son domaine (81 questions pour les 27 cours de départ). Les anciens quiz de repérage sans tentative sont remplacés par ces évaluations ; les tentatives existantes sont conservées.
+- Les devoirs créés désormais sont liés à un quiz : QCM, réponse numérique, réponse courte exacte et remise en ordre par glisser-déposer, avec correction serveur. La publication du quiz rend le devoir disponible. Les anciens devoirs à réponse libre restent identifiés comme historiques.
+- Les questions à remettre dans l’ordre sont mélangées à l’ouverture et corrigées côté serveur.
+- Ajout de profils publics avec badges, niveau, XP, domaines de prédilection calculés par matière et classement par matière dynamique.
+- Bonus de 25 XP lors de la première fin complète d’un cours ; XP de contribution pour les cours et quiz validés ; badges de tuteur vérifié et tuteur apprécié.
+- Ajout d’actions groupées propriétaire pour masquer/afficher/archiver des cours et suspendre/réactiver des comptes, avec journalisation et exclusion du propriétaire.
+- Ajout de sanctions de groupe avec durée, motif, levée manuelle et signal d’activité faible sur les 30 derniers jours ; aucune sanction automatique sur la seule base de l’activité.
+- Assistant heuristique de modération pour signaler certains messages généraux et privés, avec file de signalements et décisions réservées au propriétaire.
+- Actualisation en direct des conversations privées et du chat général toutes les deux secondes environ, avec possibilité de signaler les messages.
+- Renforcement supplémentaire du contraste des composants informatifs en mode nuit.
+- Correction de l’achat d’articles gratuits dans la boutique (coût de zéro jeton).
+- Vérifications effectuées : syntaxe Python, compilation des 54 templates Jinja, résolution des références de routes utilisées par les templates, création des tables SQLite et test de génération des 27 quiz / 81 questions. Les tests Flask complets restent à exécuter dans l’environnement Windows avec les dépendances du projet.
+
+
+## 0.7.2 — Refonte professionnelle de l’interface
+- Refonte de la page d’accueil avec une présentation plus claire, une hiérarchie visuelle plus forte et des sections dédiées aux fonctionnalités et aux publics.
+- Réorganisation de la navigation en catégories : Apprendre, Communauté, Ressources, Enseigner et Gestion. Les outils existants restent accessibles selon les permissions du compte.
+- Refonte du tableau de bord avec un accueil personnalisé, des indicateurs lisibles, des accès rapides et une meilleure mise en avant du catalogue.
+- Harmonisation des boutons, cartes, formulaires, tableaux et états vides ; amélioration de la mise en page mobile et du mode nuit.
+- Actualisation des notifications non lues toutes les 10 secondes plutôt que toutes les 2 secondes.
+- Le lanceur Windows n’essaie plus de mettre à jour pip à chaque lancement et ouvre le navigateur automatiquement après le démarrage local.
+- Le fonctionnement métier et la base de données existants sont conservés ; cette version ne constitue pas encore une publication HTTPS publique.
+
+## 0.8.0 — Campus Pro (2026-10-20)
+- Refonte du tableau de bord avec espaces adaptés aux étudiants, tuteurs/enseignants et responsables.
+- Ajout d'indicateurs pédagogiques pour les enseignants : cours, publications, apprenants inscrits et travaux à corriger.
+- Accès rapide différencié selon le rôle, avec un espace de pilotage administratif dédié.
+- Ajout d'une section « Comment ça marche » et d'une FAQ à l'accueil pour mieux expliquer l'inscription, la validation des comptes et les rôles.
+- Amélioration de l'accessibilité : lien de saut vers le contenu, focus clavier visible et favicon SVG.
+- Démarrage Windows plus robuste : création d'environnement virtuel, installation des dépendances uniquement lorsque Flask manque, ouverture du navigateur et messages d'erreur explicites.
+- Les fonctions commerciales/paiements restent désactivées ; aucune mise en ligne publique n'est créée automatiquement.
+
+
+## Version 1.0.0 — Finalisation, accueil guidé et Web Push
+- Ajout d’un guide de démarrage adapté au rôle (propriétaire, administrateur, tuteur/enseignant, étudiant), présenté à la première visite et réouvrable à tout moment.
+- Ajout des notifications Web Push avec service worker, activation explicite et gestion des abonnements par compte.
+- Toutes les notifications applicatives courantes passent désormais par un point d’entrée commun qui tente également la livraison Web Push si les clés sont configurées.
+- Le fichier Render est aligné sur le plan gratuit, le site public et le stockage temporaire accessible ; aucune fausse promesse de persistance locale n’est faite.
+- Suppression du code PIN propriétaire par défaut « 0209 » : la clé doit être configurée explicitement dans l’environnement.

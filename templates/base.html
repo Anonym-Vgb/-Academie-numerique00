@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10233f">
+  <meta name="color-scheme" content="light dark">
+  <meta name="csrf-token" content="{{ csrf_token() }}">
+  <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg') }}">
+  <link rel="manifest" href="{{ url_for('static', filename='manifest.webmanifest') }}">
+  <meta name="description" content="Campus Numérique, la plateforme pour apprendre, pratiquer et progresser ensemble.">
+  <title>{% block title %}Campus Numérique — Apprendre, pratiquer, progresser{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=1.4.0">
+</head>
+<body class="{% if current_user and current_user.status=='approved' %}authenticated-layout{% endif %}">
+<a class="skip-link" href="#main-content">Aller au contenu principal</a>
+<header class="topbar">
+  <a class="brand" href="{{ url_for('index') }}" aria-label="Campus Numérique, accueil">
+    <img class="brand-logo" src="{{ url_for('static', filename='campus-numerique.svg') }}" alt="" width="48" height="48">
+    <span class="brand-wordmark">Campus <b>Numérique</b><small>APPRENDRE · CRÉER · RÉUSSIR</small></span>
+  </a>
+  <div class="header-tools">
+    {% if current_user and current_user.status=='approved' %}
+    {% if active_disciplinary_cases %}<a class="header-guide-link" href="{{ url_for('discipline_page') }}">Convocation</a>{% endif %}
+    <button type="button" class="header-back-button" data-global-back title="Revenir à la page précédente" aria-label="Retour à la page précédente">← <span>Retour</span></button>
+    <a class="header-guide-link" href="{{ url_for('onboarding_guide') }}" title="Consulter le guide de démarrage">Guide</a>
+    <a class="header-notifications" href="{{ url_for('notifications_page') }}" aria-label="Notifications" title="Notifications">♧<span class="nav-count" id="header-notification-count" {% if not unread_notifications %}hidden{% endif %}>{{ unread_notifications if unread_notifications else '' }}</span></a>
+    <form class="header-logout-form" method="post" action="{{ url_for('logout') }}" aria-label="Déconnexion du compte de gestion">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+      <button class="owner-logout-button" type="submit" title="Fermer la session">↪ <span>Déconnexion</span></button>
+    </form>
+    {% endif %}
+    <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Activer ou désactiver le mode nuit">☾ <span>Mode nuit</span></button>
+    {% if not current_user or current_user.status!='approved' %}<button class="menu-toggle" id="menu-toggle" type="button" aria-expanded="false" aria-controls="main-nav">☰ <span>Menu</span></button>{% endif %}
+  </div>
+  <nav id="main-nav" aria-label="Navigation principale">
+    {% if current_user and current_user.status=='approved' %}
+      <a class="nav-home" href="{{ url_for('admin') if current_user.role in ['owner','admin'] else url_for('dashboard') }}">{{ 'Console de gestion' if current_user.role in ['owner','admin'] else 'Accueil' }}</a>
+      {% if current_user.role not in ['owner','admin'] %}
+      <details class="nav-group"><summary>Apprendre <span class="chevron">⌄</span></summary><div class="nav-menu">
+        <a href="{{ url_for('courses') }}"><span class="nav-menu-icon">▤</span><span><b>Catalogue des cours</b><small>Parcourir les matières</small></span></a>
+        <a href="{{ url_for('my_results') }}"><span class="nav-menu-icon">◷</span><span><b>Mes résultats</b><small>Notes et évaluations</small></span></a>
+        <a href="{{ url_for('assignments') }}"><span class="nav-menu-icon">✓</span><span><b>Devoirs</b><small>Travaux à réaliser</small></span></a>
+        <a href="{{ url_for('progression') }}"><span class="nav-menu-icon">↗</span><span><b>Ma progression</b><small>Suivre mes acquis</small></span></a>
+        <a href="{{ url_for('labs_home') }}"><span class="nav-menu-icon">⌘</span><span><b>Laboratoires</b><small>Apprendre en pratiquant</small></span></a>
+      </div></details>
+      <details class="nav-group"><summary>Communauté <span class="chevron">⌄</span></summary><div class="nav-menu">
+        <a href="{{ url_for('groups_page') }}"><span class="nav-menu-icon">◎</span><span><b>Groupes d’étude</b><small>Travailler ensemble</small></span></a>
+        <a href="{{ url_for('inbox') }}"><span class="nav-menu-icon">✉</span><span><b>Messages</b><small>Conversations privées</small></span><span class="nav-count" id="message-count" {% if not unread_messages %}hidden{% endif %}>{{ unread_messages if unread_messages else '' }}</span></a>
+        <a href="{{ url_for('community') }}"><span class="nav-menu-icon">☷</span><span><b>Forum du campus</b><small>Échanger des idées</small></span></a>
+        <a href="{{ url_for('announcements_page') }}"><span class="nav-menu-icon">📣</span><span><b>Annonces générales</b><small>Informations officielles</small></span></a>
+        <a href="{{ url_for('workspaces_page') }}"><span class="nav-menu-icon">▦</span><span><b>Espaces privés</b><small>Travail encadré avec un tuteur</small></span></a>
+        <a href="{{ url_for('duels') }}"><span class="nav-menu-icon">⚡</span><span><b>Défis & duels</b><small>Se mesurer amicalement</small></span></a>
+        <a href="{{ url_for('competitions') }}"><span class="nav-menu-icon">♜</span><span><b>Compétitions</b><small>Relever des défis</small></span></a>
+        <a href="{{ url_for('subject_rankings') }}"><span class="nav-menu-icon">★</span><span><b>Classements</b><small>Découvrir les progrès</small></span></a>
+      </div></details>
+      <details class="nav-group"><summary>Ressources <span class="chevron">⌄</span></summary><div class="nav-menu">
+        <a href="{{ url_for('media_room') }}"><span class="nav-menu-icon">▣</span><span><b>Médiathèque</b><small>Supports et documents</small></span></a>
+        <a href="{{ url_for('tutors_directory') }}"><span class="nav-menu-icon">♧</span><span><b>Tuteurs</b><small>Trouver un accompagnement</small></span></a>
+        <a href="{{ url_for('public_profile',user_id=current_user.id) }}"><span class="nav-menu-icon">◉</span><span><b>Mon profil</b><small>Gérer mon espace</small></span></a>
+        <a href="{{ url_for('perk_shop') }}"><span class="nav-menu-icon">◇</span><span><b>Récompenses du campus</b><small>Badges et avantages symboliques</small></span></a>
+        <a href="{{ url_for('elections') }}"><span class="nav-menu-icon">▥</span><span><b>Vie du campus</b><small>Élections et participation</small></span></a>
+      </div></details>
+      {% endif %}
+      {% if current_user.role == 'teacher' %}
+      <details class="nav-group"><summary>Enseigner <span class="chevron">⌄</span></summary><div class="nav-menu">
+        <a href="{{ url_for('my_courses') }}"><span class="nav-menu-icon">▤</span><span><b>Mes cours</b><small>Gérer mes contenus</small></span></a>
+        <a href="{{ url_for('create_course') }}"><span class="nav-menu-icon">＋</span><span><b>Créer un cours</b><small>Préparer une leçon</small></span></a>
+        <a href="{{ url_for('tutor_profile') }}"><span class="nav-menu-icon">♧</span><span><b>Profil tuteur</b><small>Présenter mon expertise</small></span></a>
+        {% if current_user.role=='teacher' %}<a href="{{ url_for('wallet') if commercial_mode else url_for('token_requests') }}"><span class="nav-menu-icon">◇</span><span><b>{{ 'Portefeuille' if commercial_mode else 'Mes jetons' }}</b><small>{{ 'Transactions et conversions' if commercial_mode else 'Demander une attribution' }}</small></span></a>{% endif %}
+      </div></details>
+      {% endif %}
+      {% if current_user.role in ['owner','admin'] %}
+      <details class="nav-group"><summary>Gestion <span class="chevron">⌄</span></summary><div class="nav-menu nav-menu-right">
+        <a href="{{ url_for('admin') }}"><span class="nav-menu-icon">⚙</span><span><b>Administration</b><small>Comptes et validation</small></span></a>
+        {% if admin_has_permission('view_monitoring') %}<a href="{{ url_for('admin_monitoring') }}"><span class="nav-menu-icon">◉</span><span><b>Surveillance en direct</b><small>Sessions, activité et alertes</small></span></a>{% endif %}
+        <a href="{{ url_for('community') }}"><span class="nav-menu-icon">☷</span><span><b>Chat général</b><small>Échanges de la communauté</small></span></a>
+        <a href="{{ url_for('announcements_page') }}"><span class="nav-menu-icon">📣</span><span><b>Annonces générales</b><small>Publier ou lire les annonces</small></span></a>
+        {% if current_user.role=='owner' or admin_has_permission('manage_workspaces') %}<a href="{{ url_for('workspaces_page') }}"><span class="nav-menu-icon">▦</span><span><b>Espaces de travail</b><small>Superviser les salons actifs</small></span></a>{% endif %}
+        <a href="{{ url_for('inbox') }}"><span class="nav-menu-icon">✉</span><span><b>Messages individuels</b><small>Conversations privées</small></span></a>
+        {% if admin_has_permission('manage_tutor_profiles') %}<a href="{{ url_for('admin_tutor_profiles') }}"><span class="nav-menu-icon">♧</span><span><b>Profils de tuteurs</b><small>Valider les profils soumis</small></span></a>{% endif %}{% if current_user.role=='owner' %}<a href="{{ url_for('owner_content_moderation') }}"><span class="nav-menu-icon">▣</span><span><b>Modération des contenus</b><small>Qualité du campus</small></span></a><a href="{{ url_for('owner_media_review') }}"><span class="nav-menu-icon">▣</span><span><b>Vérification photos & vidéos</b><small>Contrôler et certifier les médias</small></span></a><a href="{{ url_for('owner_reports') }}"><span class="nav-menu-icon">⚑</span><span><b>Signalements</b><small>Examiner les alertes</small></span></a><a href="{{ url_for('owner_judgment') }}"><span class="nav-menu-icon">⚖</span><span><b>Jugement & convocations</b><small>Dossiers à partir de 5 signalements</small></span></a><a href="{{ url_for('owner_commerce') }}"><span class="nav-menu-icon">¤</span><span><b>Gestion commerciale</b><small>Mode, paiements, caisse et frais</small></span></a><a href="{{ url_for('owner_commerce_tracking') }}"><span class="nav-menu-icon">⇄</span><span><b>Suivi des transactions</b><small>Élèves, tuteurs, séances et règlements</small></span></a><a href="{{ url_for('owner_complaints') }}"><span class="nav-menu-icon">⚑</span><span><b>Réclamations</b><small>Traiter les dossiers confidentiels</small></span></a><a href="{{ url_for('owner_tutor_documents') }}"><span class="nav-menu-icon">▣</span><span><b>Dossiers tuteurs</b><small>Diplômes et pièces privées</small></span></a><a href="{{ url_for('bulk_tools') }}"><span class="nav-menu-icon">☷</span><span><b>Actions groupées</b><small>Outils de gestion</small></span></a>{% endif %}
+      </div></details>
+      {% endif %}
+      {% if current_user.role=='owner' %}<a class="nav-home" href="{{ url_for('owner_commerce') }}">Gestion commerciale</a><a href="{{ url_for('owner_complaints') }}">Réclamations</a><a href="{{ url_for('owner_tutor_documents') }}">Dossiers tuteurs</a>
+      {% elif current_user.role in ['learner','teacher'] %}
+        <a href="{{ url_for('complaints_page') }}">Réclamations</a>
+        {% if current_user.role=='learner' %}<a href="{{ url_for('course_access') }}">Demander des cours</a>{% endif %}
+        {% if commercial_mode %}<a href="{{ url_for('wallet') }}">Portefeuille · {{ current_user.token_balance }}</a><a href="{{ url_for('marketplace') }}">Boutique</a><a href="{{ url_for('tutor_sessions') }}">Sessions de tutorat</a>{% endif %}
+        {% if current_user.role=='teacher' and commercial_mode %}<a href="{{ url_for('tutor_offers') }}">Mes tarifs</a>{% endif %}
+      {% endif %}
+      <details class="nav-group nav-account"><summary><span class="account-avatar">{{ current_user.display_name[:1]|upper }}</span><span class="account-label">Mon espace</span><span class="chevron">⌄</span></summary><div class="nav-menu nav-menu-right account-menu"><div class="nav-account-intro"><b>{{ current_user.display_name }}</b><small>{{ roles[current_user.role] }}</small></div><a href="{{ url_for('public_profile',user_id=current_user.id) }}"><span class="nav-menu-icon">◉</span><span><b>Voir mon profil</b><small>Informations personnelles</small></span></a><form class="nav-logout" method="post" action="{{ url_for('logout') }}"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button class="link-button" type="submit">↪ &nbsp; Se déconnecter</button></form></div></details>
+      <a class="nav-notifications" href="{{ url_for('notifications_page') }}" aria-label="Notifications" title="Notifications">♧<span class="nav-count" id="notification-count" {% if not unread_notifications %}hidden{% endif %}>{{ unread_notifications if unread_notifications else '' }}</span></a>
+    {% else %}
+      <a href="{{ url_for('index') }}#fonctionnalites">Découvrir</a>
+      <a href="{{ url_for('login') }}">Connexion</a>
+      <a href="{{ url_for('track_registration') }}">Suivre ma demande</a>
+      <a class="nav-cta" href="{{ url_for('register') }}">Rejoindre le campus <span>↗</span></a>
+    {% endif %}
+  </nav>
+</header>
+{% if current_user and current_user.status=='approved' %}
+<div class="app-shell">
+  <aside class="app-sidebar" aria-label="Menu principal du campus">
+    <div class="sidebar-account"><span class="account-avatar">{{ current_user.display_name[:1]|upper }}</span><span><b>{{ current_user.display_name }}</b><small>{{ roles[current_user.role] }}</small></span></div>
+    <nav class="sidebar-nav">
+      <span class="sidebar-section-label">ESPACE</span>
+      <a class="sidebar-link {% if request.endpoint in ['dashboard','admin'] %}active{% endif %}" href="{{ url_for('admin') if current_user.role in ['owner','admin'] else url_for('dashboard') }}"><span>⌂</span><b>{{ 'Console de gestion' if current_user.role in ['owner','admin'] else 'Tableau de bord' }}</b></a>
+      {% if current_user.role not in ['owner','admin'] %}
+      <span class="sidebar-section-label">APPRENDRE</span>
+      <a class="sidebar-link {% if request.endpoint in ['courses','course_detail','lesson','my_courses'] %}active{% endif %}" href="{{ url_for('courses') }}"><span>▤</span><b>Cours</b></a>
+      <a class="sidebar-link {% if request.endpoint in ['my_results','quiz_results','attempt_result'] %}active{% endif %}" href="{{ url_for('my_results') }}"><span>◷</span><b>Mes résultats</b></a>
+      <a class="sidebar-link {% if request.endpoint in ['assignments','assignment_submissions'] %}active{% endif %}" href="{{ url_for('assignments') }}"><span>✓</span><b>Devoirs</b></a>
+      <a class="sidebar-link {% if request.endpoint=='progression' %}active{% endif %}" href="{{ url_for('progression') }}"><span>↗</span><b>Progression</b></a>
+      <a class="sidebar-link {% if request.endpoint in ['labs_home','mathematics_lab','physics_lab','python_lab'] %}active{% endif %}" href="{{ url_for('labs_home') }}"><span>⌘</span><b>Laboratoires</b></a>
+      {% if current_user.role=='teacher' %}<a class="sidebar-link {% if request.endpoint in ['create_course','edit_course'] %}active{% endif %}" href="{{ url_for('my_courses') }}"><span>✎</span><b>Mes cours à gérer</b></a><a class="sidebar-link" href="{{ url_for('wallet') if commercial_mode else url_for('token_requests') }}"><span>◇</span><b>{{ 'Portefeuille' if commercial_mode else 'Mes jetons' }}</b></a>{% endif %}
+      <span class="sidebar-section-label">COMMUNAUTÉ</span>
+      {% else %}
+      <span class="sidebar-section-label">SUPERVISION</span>
+      {% if admin_has_permission('view_monitoring') %}<a class="sidebar-link {% if request.endpoint=='admin_monitoring' %}active{% endif %}" href="{{ url_for('admin_monitoring') }}"><span>◉</span><b>Surveillance</b><span class="sidebar-live-dot"></span></a>{% endif %}
+      {% if current_user.role=='owner' %}<a class="sidebar-link" href="{{ url_for('admin') }}#admin-permissions"><span>♙</span><b>Autorisations admin</b></a>{% endif %}
+      {% endif %}
+      <a class="sidebar-link {% if request.endpoint=='community' %}active{% endif %}" href="{{ url_for('community') }}"><span>☷</span><b>Chat général</b></a>
+      <a class="sidebar-link {% if request.endpoint in ['inbox','direct_chat'] %}active{% endif %}" href="{{ url_for('inbox') }}"><span>✉</span><b>Chat individuel</b><span class="sidebar-count" id="sidebar-chat-count" {% if not unread_messages %}hidden{% endif %}>{{ unread_messages if unread_messages else '' }}</span></a>
+      <a class="sidebar-link {% if request.endpoint=='announcements_page' %}active{% endif %}" href="{{ url_for('announcements_page') }}"><span>📣</span><b>Annonces générales</b></a>
+      {% if current_user.role not in ['owner','admin'] or current_user.role=='owner' or admin_has_permission('manage_workspaces') %}<a class="sidebar-link {% if request.endpoint in ['workspaces_page','workspace_detail'] %}active{% endif %}" href="{{ url_for('workspaces_page') }}"><span>▦</span><b>Espaces de travail</b></a>{% endif %}
+      {% if current_user.role not in ['owner','admin'] %}
+      <a class="sidebar-link {% if request.endpoint in ['groups_page','group_detail'] %}active{% endif %}" href="{{ url_for('groups_page') }}"><span>◎</span><b>Groupes d’étude</b></a>
+      <a class="sidebar-link {% if request.endpoint=='media_room' %}active{% endif %}" href="{{ url_for('media_room') }}"><span>▣</span><b>Médiathèque</b></a>
+      <a class="sidebar-link" href="{{ url_for('tutors_directory') }}"><span>♧</span><b>Tuteurs</b></a>
+      <a class="sidebar-link" href="{{ url_for('perk_shop') }}"><span>◇</span><b>Récompenses</b></a>
+      <a class="sidebar-link" href="{{ url_for('elections') }}"><span>▥</span><b>Vie du campus</b></a>
+      {% else %}
+      <span class="sidebar-section-label">ADMINISTRATION</span>
+      <a class="sidebar-link {% if request.endpoint=='admin' %}active{% endif %}" href="{{ url_for('admin') }}"><span>⚙</span><b>Gestion des comptes</b></a>
+      {% if admin_has_permission('review_courses') or admin_has_permission('manage_courses') %}<a class="sidebar-link" href="{{ url_for('admin') }}#soumissions"><span>▤</span><b>Gestion des cours</b></a>{% endif %}
+      {% if admin_has_permission('manage_groups') %}<a class="sidebar-link" href="{{ url_for('admin_group_requests') }}"><span>◎</span><b>Demandes de groupes</b></a>{% endif %}
+      {% if admin_has_permission('manage_enrollments') %}<a class="sidebar-link" href="{{ url_for('admin_enrollments') }}"><span>🔑</span><b>Accès aux cours</b></a>{% endif %}
+      {% if admin_has_permission('manage_assignments') %}<a class="sidebar-link {% if request.endpoint in ['assignment_new','assignment_submissions','assignment_grade'] %}active{% endif %}" href="{{ url_for('assignment_new') }}"><span>✓</span><b>Créer des devoirs</b></a>{% endif %}
+      {% if admin_has_permission('manage_competitions') %}<a class="sidebar-link {% if request.endpoint in ['competitions','manage_competition','competition_grade'] %}active{% endif %}" href="{{ url_for('competitions') }}"><span>🏆</span><b>Compétitions</b></a>{% endif %}
+      {% if admin_has_permission('manage_resources') %}<a class="sidebar-link {% if request.endpoint in ['media_room','media_new'] %}active{% endif %}" href="{{ url_for('media_room') }}"><span>▣</span><b>Ressources et médias</b></a>{% endif %}
+      {% if admin_has_permission('manage_tutor_profiles') %}<a class="sidebar-link" href="{{ url_for('admin_tutor_profiles') }}"><span>♧</span><b>Profils de tuteurs</b></a>{% endif %}{% if admin_has_permission('moderate_community') %}<a class="sidebar-link" href="{{ url_for('community_moderation') }}"><span>⚖</span><b>Modération communautaire</b></a>{% endif %}{% if current_user.role=='owner' %}<a class="sidebar-link" href="{{ url_for('owner_reports') }}"><span>⚑</span><b>Signalements</b></a><a class="sidebar-link" href="{{ url_for('owner_judgment') }}"><span>⚖</span><b>Jugement & convocations</b></a><a class="sidebar-link" href="{{ url_for('bulk_tools') }}"><span>☷</span><b>Actions groupées</b></a>{% endif %}
+      {% endif %}
+      <span class="sidebar-section-label">MON COMPTE</span>
+      <a class="sidebar-link {% if request.endpoint=='public_profile' %}active{% endif %}" href="{{ url_for('public_profile',user_id=current_user.id) }}"><span>◉</span><b>Mon profil</b></a>
+      <a class="sidebar-link {% if request.endpoint=='notifications_page' %}active{% endif %}" href="{{ url_for('notifications_page') }}"><span>♧</span><b>Notifications</b><span class="sidebar-count" id="sidebar-notification-count" {% if not unread_notifications %}hidden{% endif %}>{{ unread_notifications if unread_notifications else '' }}</span></a>
+      {% if current_user.role=='owner' %}<a class="sidebar-link {% if request.endpoint=='owner_commerce' %}active{% endif %}" href="{{ url_for('owner_commerce') }}"><span>¤</span><b>Gestion commerciale</b></a><a class="sidebar-link" href="{{ url_for('owner_complaints') }}"><span>⚑</span><b>Réclamations</b></a><a class="sidebar-link" href="{{ url_for('owner_tutor_documents') }}"><span>▣</span><b>Dossiers tuteurs</b></a>
+      {% elif current_user.role in ['learner','teacher'] %}<a class="sidebar-link" href="{{ url_for('complaints_page') }}"><span>⚑</span><b>Réclamations</b></a>{% if current_user.role=='learner' %}<a class="sidebar-link" href="{{ url_for('course_access') }}"><span>▤</span><b>Demander des cours</b></a>{% endif %}{% if commercial_mode %}<a class="sidebar-link" href="{{ url_for('wallet') }}"><span>¤</span><b>Portefeuille · {{ current_user.token_balance }}</b></a><a class="sidebar-link" href="{{ url_for('marketplace') }}"><span>▣</span><b>Boutique & tuteurs</b></a><a class="sidebar-link" href="{{ url_for('tutor_sessions') }}"><span>◷</span><b>Suivi des sessions</b></a>{% endif %}{% endif %}
+    </nav>
+    <div class="sidebar-footer"><span class="online-indicator"></span> Session sécurisée</div>
+  </aside>
+  <main class="container app-main" id="main-content" tabindex="-1">
+{% else %}
+<main class="container" id="main-content" tabindex="-1">
+{% endif %}
+  {% with messages=get_flashed_messages(with_categories=true) %}{% if messages %}<div class="flash-stack" role="status">{% for category,message in messages %}<div class="flash {{ category }}">{{ message }}</div>{% endfor %}</div>{% endif %}{% endwith %}
+  {% block content %}{% endblock %}
+</main>
+{% if current_user and current_user.status=='approved' %}</div>{% endif %}
+{% if show_onboarding and onboarding_guide %}
+<div class="onboarding-backdrop" role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
+  <section class="onboarding-dialog">
+    <div class="onboarding-head"><span class="eyebrow">{{ onboarding_guide.eyebrow }}</span><span class="onboarding-step-count">PREMIÈRE VISITE</span></div>
+    <h2 id="onboarding-title">{{ onboarding_guide.title }}</h2><p class="onboarding-intro">{{ onboarding_guide.intro }}</p>
+    <div class="onboarding-step-grid">{% for step in onboarding_guide.steps %}<article class="onboarding-step"><span class="onboarding-step-index">{{ '%02d'|format(loop.index) }}</span><h3>{{ step.title }}</h3><p>{{ step.body }}</p><a data-complete-onboarding href="{{ step.url }}">{{ step.action }} ↗</a></article>{% endfor %}</div>
+    <div class="onboarding-actions"><a class="button secondary" href="{{ url_for('onboarding_guide') }}">Consulter le guide plus tard</a><form method="post" action="{{ url_for('onboarding_complete') }}"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button class="button primary" type="submit">J’ai compris, commencer</button></form></div>
+    <p class="onboarding-footnote">Tu pourras rouvrir ce guide à tout moment avec le lien « Guide » en haut de l’écran.</p>
+  </section>
+</div>
+{% endif %}
+<div class="toast-region" id="toast-region" aria-live="polite" aria-atomic="false"></div>
+<footer class="footer"><div class="footer-brand"><img class="brand-logo" src="{{ url_for('static', filename='campus-numerique.svg') }}" alt="" width="40" height="40"><span><b>Campus Numérique</b><small>Apprendre avec méthode. Progresser avec confiance.</small></span></div><div class="footer-meta"><span>© {{ current_year }} Campus Numérique</span><span>Un campus pour apprendre, pratiquer et partager.</span></div></footer>
+<script>
+(function(){
+ const root=document.documentElement,btn=document.getElementById('theme-toggle'),menu=document.getElementById('menu-toggle'),nav=document.getElementById('main-nav');
+ window.vcToast=function(message,type='info',href=''){
+   const region=document.getElementById('toast-region');if(!region)return;
+   const item=document.createElement(href&&href.startsWith('/')&&!href.startsWith('//')?'a':'div');
+   item.className='toast-item toast-'+(type||'info');item.setAttribute('role','status');item.textContent=String(message||'');
+   if(item.tagName==='A')item.href=href;
+   const close=document.createElement('button');close.type='button';close.className='toast-close';close.setAttribute('aria-label','Fermer la notification');close.textContent='×';close.addEventListener('click',e=>{e.preventDefault();e.stopPropagation();item.classList.add('toast-leaving');setTimeout(()=>item.remove(),220)});item.append(close);region.append(item);
+   while(region.children.length>5)region.firstElementChild.remove();
+   let timer;const dismiss=()=>{item.classList.add('toast-leaving');setTimeout(()=>item.remove(),240)};const scheduleDismiss=()=>{clearTimeout(timer);timer=setTimeout(dismiss,6200)};item.addEventListener('mouseenter',()=>clearTimeout(timer));item.addEventListener('mouseleave',scheduleDismiss);scheduleDismiss();
+ };
+ let saved='light';try{saved=localStorage.getItem('vc-theme')||'light'}catch(e){}if(saved==='dark')root.dataset.theme='dark';
+ function label(){if(btn)btn.innerHTML=(root.dataset.theme==='dark'?'☀ <span>Mode jour</span>':'☾ <span>Mode nuit</span>')}label();
+ btn?.addEventListener('click',()=>{const dark=root.dataset.theme!=='dark';if(dark)root.dataset.theme='dark';else delete root.dataset.theme;try{localStorage.setItem('vc-theme',dark?'dark':'light')}catch(e){}label()});
+ menu?.addEventListener('click',()=>{const open=nav.classList.toggle('nav-open');menu.setAttribute('aria-expanded',String(open))});
+ document.querySelector('[data-global-back]')?.addEventListener('click',()=>{try{const ref=document.referrer;if(ref&&new URL(ref).origin===window.location.origin){history.back();return}}catch(e){}window.location.href={{ (url_for('admin') if current_user and current_user.role in ['owner','admin'] else url_for('dashboard'))|tojson }};});
+ // Remember the viewport for POST/redirect/GET workflows that stay on the same page.
+ // AJAX chat forms call preventDefault and are intentionally excluded.
+ document.addEventListener('submit',e=>{if(e.defaultPrevented)return;const form=e.target;if(!(form instanceof HTMLFormElement)||String(form.method).toLowerCase()!=='post')return;try{sessionStorage.setItem('vc-preserve-scroll',JSON.stringify({path:location.pathname,y:window.scrollY,at:Date.now()}))}catch(_){}},true);
+ window.addEventListener('load',()=>{try{const raw=sessionStorage.getItem('vc-preserve-scroll');if(!raw)return;sessionStorage.removeItem('vc-preserve-scroll');const savedPosition=JSON.parse(raw);if(savedPosition.path===location.pathname&&!location.hash&&Date.now()-savedPosition.at<15000)requestAnimationFrame(()=>window.scrollTo(0,Number(savedPosition.y)||0));}catch(_){}});
+ document.querySelectorAll('.flash-stack .flash').forEach((flash,index)=>{setTimeout(()=>{flash.classList.add('flash-fading');setTimeout(()=>flash.remove(),350)},5500+index*250)});
+ document.addEventListener('click',e=>{if(!e.target.closest('.nav-group'))document.querySelectorAll('.nav-group[open]').forEach(d=>d.removeAttribute('open'))});
+ {% if current_user and current_user.status=='approved' %}
+ let lastNotice=null;async function refreshUnread(){try{const r=await fetch("{{ url_for('unread_counts') }}",{headers:{'Accept':'application/json'},cache:'no-store'});if(!r.ok)return;const d=await r.json();if(d.latest){if(lastNotice===null)lastNotice=Number(d.latest.id);else if(Number(d.latest.id)>lastNotice){const msg=[d.latest.title,d.latest.body].filter(Boolean).join(' — ');window.vcToast(msg||'Nouvelle activité sur Campus Numérique','info',d.latest.target_url||'');if(d.browser_enabled&&'Notification'in window&&Notification.permission==='granted'){try{const n=new Notification(d.latest.title,{body:d.latest.body||'Nouveau message sur Campus Numérique'});n.onclick=()=>{if(d.latest.target_url&&d.latest.target_url.startsWith('/')&&!d.latest.target_url.startsWith('//'))window.location.href=d.latest.target_url}}catch(_){}}lastNotice=Number(d.latest.id)}}for(const [ids,value] of [[['message-count','sidebar-chat-count'],d.messages],[['notification-count','header-notification-count','sidebar-notification-count'],d.notifications]]){ids.forEach(id=>document.querySelectorAll('#'+id).forEach(el=>{el.textContent=value>99?'99+':String(value);el.hidden=!value}))}}catch(e){}}
+ const presenceToken={{ csrf_token()|tojson }};
+ document.querySelectorAll('[data-complete-onboarding]').forEach(link=>link.addEventListener('click',async event=>{event.preventDefault();try{await fetch("{{ url_for('onboarding_complete') }}",{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json','X-CSRFToken':presenceToken},body:JSON.stringify({_csrf:presenceToken}),keepalive:true});}catch(_){}window.location.href=link.href;}));
+ async function sendPresence(){try{const body=new URLSearchParams({_csrf:presenceToken,current_path:window.location.pathname});await fetch("{{ url_for('presence_heartbeat') }}",{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8','Accept':'application/json','X-CSRFToken':presenceToken},body:body.toString(),cache:'no-store',keepalive:true})}catch(e){}}
+ setInterval(refreshUnread,5000);refreshUnread();sendPresence();setInterval(sendPresence,20000);
+ {% endif %}
+ // News carousel: safe DOM rendering; source titles/images are data, never injected as HTML.
+ const newsRoot=document.querySelector('.news-carousel');
+ if(newsRoot){
+   const stage=newsRoot.querySelector('#news-carousel-stage'),position=newsRoot.querySelector('#news-carousel-position');
+   const endpoint=newsRoot.dataset.newsEndpoint;let newsItems=[],newsIndex=0,newsTimer=null;
+   const make=(tag,cls,text)=>{const el=document.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=String(text);return el;};
+   function drawNews(){if(!stage||!position)return;stage.replaceChildren();if(!newsItems.length){const empty=make('div','news-empty');empty.append(make('span','news-empty-icon','🌍'),make('div','', 'Les actualités ne sont pas disponibles pour le moment.'),make('small','', 'Vérifie ta connexion ou consulte les sources des éditeurs.'));stage.append(empty);position.textContent='Flux indisponible';return;}
+     newsIndex=(newsIndex+newsItems.length)%newsItems.length;const item=newsItems[newsIndex],feature=make('article','news-feature');const visual=make('div','news-feature-visual');
+     if(item.image){try{const u=new URL(item.image);if(u.protocol==='https:'){const im=make('img','news-feature-image');im.src=u.href;im.alt='Illustration de l’actualité';im.loading='lazy';im.referrerPolicy='no-referrer';im.onerror=()=>{im.remove();visual.classList.add('news-visual-placeholder');visual.append(make('span','news-visual-globe','🌍'));};visual.append(im);}else throw new Error('URL non sécurisée');}catch(_){visual.classList.add('news-visual-placeholder');visual.append(make('span','news-visual-globe','🌍'));}}
+     else{visual.classList.add('news-visual-placeholder');visual.append(make('span','news-visual-globe','🌍'),make('span','news-visual-caption','LE MONDE EN MOUVEMENT'));}
+     const copy=make('div','news-feature-copy');copy.append(make('span','news-source-pill',item.source||'Source'),make('h3','',item.title||'Actualité'));if(item.description)copy.append(make('p','',item.description));const meta=make('div','news-feature-meta',item.published||'Flux RSS public');const link=make('a','button primary','Lire l’article ↗');link.href=item.link;link.target='_blank';link.rel='noopener noreferrer';link.referrerPolicy='no-referrer';copy.append(meta,link);feature.append(visual,copy);stage.append(feature);position.textContent=`${newsIndex+1} / ${newsItems.length}`;
+   }
+   async function loadNews(){try{const r=await fetch(endpoint,{headers:{'Accept':'application/json'},cache:'no-store'});if(!r.ok)throw new Error('flux indisponible');const data=await r.json();newsItems=Array.isArray(data.items)?data.items.filter(x=>x&&typeof x.title==='string'&&typeof x.link==='string'&&x.link.startsWith('https://')):[];newsIndex=0;drawNews();}catch(_){newsItems=[];drawNews();}}
+   newsRoot.querySelector('#news-carousel-prev')?.addEventListener('click',()=>{newsIndex--;drawNews();});newsRoot.querySelector('#news-carousel-next')?.addEventListener('click',()=>{newsIndex++;drawNews();});
+   loadNews();newsTimer=setInterval(()=>{if(newsItems.length){newsIndex++;drawNews();}},8500);setInterval(loadNews,300000);
+   document.addEventListener('visibilitychange',()=>{if(!document.hidden&&(!newsItems.length||!newsTimer))loadNews();});
+ }
+})();
+</script>
+{% if current_user and session_remaining_seconds is not none %}
+<script>
+(()=>{
+  const loginUrl={{ url_for('login', expired='1')|tojson }};
+  const activityUrl={{ url_for('session_activity_ping')|tojson }};
+  const csrf={{ csrf_token()|tojson }};
+  let timer=null, lastSent=0, sending=false;
+  function setRemaining(seconds){
+    const milliseconds=Math.max(0, Number(seconds||0)*1000);
+    if(timer)clearTimeout(timer);
+    timer=setTimeout(()=>window.location.replace(loginUrl),milliseconds);
+  }
+  window.vcResetSessionLogoutTimer=setRemaining;
+  setRemaining({{ session_remaining_seconds|int }});
+  async function markActivity(force=false){
+    // Refresh the local countdown immediately after genuine user interaction.
+    setRemaining(300);
+    const now=Date.now();
+    if(sending || (!force && now-lastSent<12000))return;
+    sending=true;lastSent=now;
+    try{
+      const r=await fetch(activityUrl,{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json','X-CSRFToken':csrf},body:JSON.stringify({_csrf:csrf}),cache:'no-store',keepalive:true});
+      if(r.status===401){window.location.replace(loginUrl);return;}
+      if(r.ok){const data=await r.json();setRemaining(data.remaining_seconds||300);}
+    }catch(_){/* The server still enforces expiry on the next protected request. */}
+    finally{sending=false;}
+  }
+  ['pointerdown','keydown','touchstart','input','change'].forEach(type=>document.addEventListener(type,()=>markActivity(false),{passive:true,capture:true}));
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)markActivity(true);});
+  // A booked live tutoring room may last several hours. Keep the login active during that
+  // scheduled room only; the server still ends tutor access at the appointment deadline.
+  setInterval(()=>{if(document.querySelector('[data-live-countdown]'))markActivity(true);},45000);
+  // Keep the required close-confirmation prompt in front until the participant chooses Yes/No.
+  let confirmationSubmitting=false;
+  document.querySelectorAll('form[data-confirmation-required]').forEach(form=>form.addEventListener('submit',()=>{confirmationSubmitting=true;}));
+  window.addEventListener('beforeunload',event=>{if(!confirmationSubmitting&&document.querySelector('[data-confirmation-required]')){event.preventDefault();event.returnValue='';}});
+})();
+</script>
+{% endif %}
+{% block scripts %}{% endblock %}
+</body></html>
