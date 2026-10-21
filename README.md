@@ -16,6 +16,12 @@ Campus Numérique est une plateforme académique Flask destinée aux élèves, a
 - Contrôle pédagogique avant paiement : mini-cours, présence d’une activité du tuteur dans le journal et le chat, évaluation publiée et devoir d’au moins 10 questions complètes ; un règlement est bloqué si un prérequis manque.
 - Laboratoires numériques et expériences pédagogiques.
 
+## Base de données
+
+Sur Render, l’application utilise PostgreSQL automatiquement si `DATABASE_URL` est configurée. Cette version exploite la variable déjà présente dans le service ; aucune nouvelle variable n’est requise. En local, si `DATABASE_URL` est absente, l’application conserve SQLite. Les données de l’ancien fichier SQLite ne sont pas copiées automatiquement dans PostgreSQL. Sur Render, vérifie `/health` : le JSON doit indiquer `"database":"postgresql"` après le déploiement.
+
+Les données relationnelles PostgreSQL persistent, mais les fichiers uploadés restent éphémères tant que `VAGABOND_DATA_DIR` et `VAGABOND_UPLOADS_DIR` pointent vers `/tmp`. Prévoir un stockage de fichiers durable avant d’utiliser des preuves de paiement, médias ou documents d’identité avec de vrais utilisateurs.
+
 ## Développement local
 
 Installer les dépendances :

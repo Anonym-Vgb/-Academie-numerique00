@@ -307,14 +307,14 @@
   setRemaining({{ session_remaining_seconds|int }});
   async function markActivity(force=false){
     // Refresh the local countdown immediately after genuine user interaction.
-    setRemaining(300);
+    setRemaining(1800);
     const now=Date.now();
     if(sending || (!force && now-lastSent<12000))return;
     sending=true;lastSent=now;
     try{
       const r=await fetch(activityUrl,{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json','X-CSRFToken':csrf},body:JSON.stringify({_csrf:csrf}),cache:'no-store',keepalive:true});
       if(r.status===401){window.location.replace(loginUrl);return;}
-      if(r.ok){const data=await r.json();setRemaining(data.remaining_seconds||300);}
+      if(r.ok){const data=await r.json();setRemaining(data.remaining_seconds||1800);}
     }catch(_){/* The server still enforces expiry on the next protected request. */}
     finally{sending=false;}
   }

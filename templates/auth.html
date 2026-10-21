@@ -33,7 +33,14 @@
  function sync(){if(wrap)wrap.hidden=!claim?.checked;if(role&&claim?.checked)role.value='learner';if(role)role.disabled=!!claim?.checked;}claim?.addEventListener('change',sync);sync();
  const form=document.querySelector('.auth-panel form');form?.addEventListener('submit',()=>{
    const field=form.querySelector('[name="tab_nonce"]');let nonce='';
-   try{const bytes=new Uint8Array(36);crypto.getRandomValues(bytes);nonce=Array.from(bytes,x=>x.toString(16).padStart(2,'0')).join('');sessionStorage.setItem('cn-tab-session',nonce);}catch(_){nonce='';}
+   const existingToken={{ session.get('auth_tab_session','')|tojson }};
+   try{
+     const stored=sessionStorage.getItem('cn-tab-session');
+     // Reuse a marker only when this is already the bound tab. A different tab gets
+     // its own nonce, so the server can refuse it without displacing the first session.
+     if(existingToken&&stored===existingToken)nonce=existingToken;
+     else{const bytes=new Uint8Array(36);crypto.getRandomValues(bytes);nonce=Array.from(bytes,x=>x.toString(16).padStart(2,'0')).join('');sessionStorage.setItem('cn-tab-session',nonce);}
+   }catch(_){nonce='';}
    if(field)field.value=nonce;
  });
 })();

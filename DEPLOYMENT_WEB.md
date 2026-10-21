@@ -1,10 +1,12 @@
-# Campus Numérique 1.4.0 — déploiement Render
+# Campus Numérique 1.5.1 — déploiement Render
 
 ## Avant de déployer
 
 Le projet peut démarrer sur l’offre gratuite Render avec `render.yaml`, Gunicorn et HTTPS. Cette configuration est destinée aux essais et à la démonstration. Elle utilise `/tmp/vagabond_city`, car le plan gratuit ne permet pas de disque persistant.
 
-**Limite majeure : les fichiers locaux du plan gratuit sont éphémères.** La base SQLite, les inscriptions, les messages, les fichiers téléversés et les abonnements aux notifications peuvent disparaître lorsque Render redémarre, redéploie ou met le service en veille. Render documente cette limite dans [sa documentation des services gratuits](https://render.com/docs/free). Pour un véritable lancement public avec des données utilisateurs, il faut migrer la base vers un stockage externe durable et adapter le stockage des fichiers. Ne promets pas à tes utilisateurs que leurs données sont conservées tant que cette migration n’est pas faite.
+**Base de données :** si la variable `DATABASE_URL` existe dans l’environnement Render, Campus Numérique utilise PostgreSQL et crée/complète son schéma au démarrage. SQLite reste le mode de secours pour le développement local lorsque `DATABASE_URL` est absente. Les données qui se trouvaient dans l’ancien fichier SQLite ne sont pas automatiquement copiées dans PostgreSQL ; une base PostgreSQL neuve démarre sans ces anciens comptes.
+
+**Attention aux fichiers :** `VAGABOND_UPLOADS_DIR` et `VAGABOND_DATA_DIR` pointent toujours vers `/tmp` sur cette configuration gratuite. Les preuves de paiement, documents privés, médias et clés locales enregistrés comme fichiers restent éphémères, même si les lignes de la base PostgreSQL persistent. Pour lancer avec de vrais documents utilisateurs, il faudra ensuite prévoir un stockage persistant dédié et des sauvegardes privées.
 
 ## Déploiement avec GitHub
 
@@ -12,7 +14,8 @@ Le projet peut démarrer sur l’offre gratuite Render avec `render.yaml`, Gunic
 2. Dans Render, crée ou ouvre le Web Service relié à ce dépôt. Vérifie que la commande de build est `pip install -r requirements.txt` et la commande de démarrage `gunicorn app:app --bind 0.0.0.0:$PORT --workers 2 --timeout 120`.
 3. Dans **Environment**, vérifie ces valeurs :
    - `VAGABOND_DATA_DIR` = `/tmp/vagabond_city/data`
-   - `VAGABOND_DB` = `/tmp/vagabond_city/data/vagabond_city.sqlite3`
+   - `DATABASE_URL` = l’Internal Database URL de la base PostgreSQL Render (à conserver dans les variables du service). Elle prend la priorité sur `VAGABOND_DB`.
+   - `VAGABOND_DB` = `/tmp/vagabond_city/data/vagabond_city.sqlite3` (secours local uniquement si `DATABASE_URL` est absente).
    - `VAGABOND_UPLOADS_DIR` = `/tmp/vagabond_city/uploads`
    - `VAGABOND_HTTPS` = `1`
    - `VAGABOND_PRIVATE_ACCESS` = `0` pour que le site soit public
@@ -20,7 +23,7 @@ Le projet peut démarrer sur l’offre gratuite Render avec `render.yaml`, Gunic
    - `VAGABOND_OWNER_REGISTRATION_PIN` = le PIN de création du propriétaire (version 1.4.0 : au moins 10 caractères/chiffres, configuré uniquement dans Render). Des valeurs courantes comme `0209` sont refusées.
 4. Vérifie qu’aucun disque configuré avec `/var/data` ne reste dans le fichier Blueprint. Le `render.yaml` inclus correspond au plan gratuit.
 5. Lance **Manual Deploy → Deploy latest commit**, puis vérifie les Logs. Le service doit répondre en HTTPS.
-6. Connecte-toi au compte propriétaire existant et vérifie la console de gestion, les inscriptions, la messagerie et les notifications. Teste ensuite un compte étudiant séparé.
+6. Si la base PostgreSQL est neuve, crée le compte propriétaire à nouveau à l’aide de `VAGABOND_OWNER_REGISTRATION_PIN`, puis vérifie la console, les inscriptions, la messagerie, les compétitions et les paiements. Teste ensuite un compte étudiant séparé.
 
 ## Activer les notifications hors application
 
@@ -41,7 +44,7 @@ Tant que le compte propriétaire n’existe pas, l’option apparaît sur la pag
 
 ## Suivi d’inscription et sessions
 
-Le demandeur peut consulter `/suivi-inscription` avec son identifiant et son mot de passe. Cette vérification ne crée pas de session et n’accorde pas accès au campus. Les comptes approuvés peuvent ensuite utiliser la page de connexion. Chaque compte ne conserve qu’une session active ; toute nouvelle connexion remplace la précédente et chaque session expire après cinq minutes d’inactivité. Les sondages de fond ne prolongent pas la session ; un salon de tutorat en direct maintient l’accès jusqu’à l’échéance réservée, nécessaire pour les séances de plusieurs heures. Sur un ordinateur ou un navigateur partagé, déconnecte-toi manuellement après usage : le lien public ne transmet pas les cookies de session, mais un même profil de navigateur déjà connecté conserve son cookie tant qu’il est valide.
+Le demandeur peut consulter `/suivi-inscription` avec son identifiant et son mot de passe. Cette vérification ne crée pas de session et n’accorde pas accès au campus. Les comptes approuvés peuvent ensuite utiliser la page de connexion. Chaque compte ne conserve qu’une session active : une seconde connexion depuis un autre appareil est refusée sans déconnecter la première. Une session expire après 30 minutes d’inactivité. Les sondages de fond ne prolongent pas la session ; un salon de tutorat en direct maintient l’accès jusqu’à l’échéance réservée, nécessaire pour les séances de plusieurs heures. Sur un ordinateur ou un navigateur partagé, déconnecte-toi manuellement après usage : le lien public ne transmet pas les cookies de session, mais un même profil de navigateur déjà connecté conserve son cookie tant qu’il est valide.
 
 
 ## Fonctions médias et salons de séance (version 1.4.0)
@@ -50,7 +53,7 @@ Les séances payantes incluent maintenant un salon privé par session, des messa
 
 Les nouveaux médias privés ne doivent pas être exposés par une URL publique directe ; les routes de lecture vérifient l’identité et la participation. Les photos et vidéos téléchargées restent soumises aux limites de taille et d’extension définies dans le code.
 
-Le lancement en production reste suspendu jusqu’aux tests complets et jusqu’à la mise en place d’un stockage durable. L’offre Render gratuite avec `/tmp` ne permet pas de garantir la conservation des comptes, messages, justificatifs de paiement ou documents d’identité.
+La base PostgreSQL permet de conserver les données relationnelles, mais la configuration de fichiers en `/tmp` reste temporaire. Avant une exploitation réelle, teste tous les parcours et prévois un stockage durable pour les justificatifs de paiement, médias et documents privés.
 
 
 ## Séances temporisées — version 1.5.0

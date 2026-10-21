@@ -10,6 +10,7 @@ from flask import Flask, abort, flash, g, jsonify, make_response, redirect, rend
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 from urllib.parse import urlparse, parse_qs, urlencode, urlsplit, urlunsplit
+from database import connect_database, using_postgres
 
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get('VAGABOND_DATA_DIR', BASE / 'data')); DATA.mkdir(parents=True, exist_ok=True)
@@ -27,10 +28,10 @@ app = Flask(__name__)
 app.config.update(SECRET_KEY=APP_SECRET, MAX_CONTENT_LENGTH=300*1024*1024,
                   SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax',
                   SESSION_COOKIE_NAME='vagabond_city_session', SESSION_REFRESH_EACH_REQUEST=False,
-                  PERMANENT_SESSION_LIFETIME=timedelta(seconds=300),
+                  PERMANENT_SESSION_LIFETIME=timedelta(seconds=1800),
                   SESSION_COOKIE_SECURE=os.environ.get('VAGABOND_HTTPS', '0') == '1')
-# Authenticated sessions are deliberately short-lived: five minutes from login, even if active.
-SESSION_TTL_SECONDS = 300
+# Authenticated sessions expire after 30 minutes without genuine user activity.
+SESSION_TTL_SECONDS = 30 * 60
 # Send push requests away from the page request path so broadcast notifications do not block the UI.
 _PUSH_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix='vagabond-push')
 
@@ -83,12 +84,42 @@ def now(): return datetime.now(timezone.utc).isoformat(timespec='seconds')
 def parse_dt(s):
     try: return datetime.fromisoformat(s)
     except (TypeError, ValueError): return datetime.now(timezone.utc)
+
+def schedule_to_utc(raw):
+    """Normalize a datetime-local form value to a timezone-aware UTC ISO string."""
+    raw=(raw or '').strip()
+    if not raw: return ''
+    try:
+        value=datetime.fromisoformat(raw)
+        if value.tzinfo is None: value=value.replace(tzinfo=timezone.utc)
+        else: value=value.astimezone(timezone.utc)
+        return value.isoformat(timespec='seconds')
+    except (TypeError,ValueError):
+        return None
+
+def utc_datetime(raw, fallback=None):
+    if not raw: return fallback
+    try: value=datetime.fromisoformat(raw)
+    except (TypeError,ValueError): return fallback
+    if value.tzinfo is None: value=value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+def elapsed_seconds(started_at, finished_at=None):
+    start=utc_datetime(started_at)
+    finish=utc_datetime(finished_at,datetime.now(timezone.utc))
+    if not start: return 0.0
+    return max(0.0,(finish-start).total_seconds())
+
+def seconds_left(started_at, duration_minutes):
+    start=utc_datetime(started_at)
+    if not start: return None
+    return max(0,int((start+timedelta(minutes=max(1,int(duration_minutes or 1)))-datetime.now(timezone.utc)).total_seconds()))
 def get_db():
     if 'db' not in g:
-        g.db = sqlite3.connect(DB_PATH, timeout=15)
-        g.db.row_factory = sqlite3.Row
-        g.db.execute('PRAGMA foreign_keys=ON')
-        g.db.execute('PRAGMA busy_timeout=15000')
+        g.db = connect_database(DB_PATH, timeout=15)
+        # Both drivers expose rows by name and index through their row adapters.
+        if not using_postgres():
+            g.db.row_factory = sqlite3.Row
     return g.db
 @app.teardown_appcontext
 def close_db(exc):
@@ -96,7 +127,12 @@ def close_db(exc):
     if conn is not None: conn.close()
 
 def init_db():
-    conn = sqlite3.connect(DB_PATH); conn.execute('PRAGMA foreign_keys=ON')
+    conn = connect_database(DB_PATH, timeout=15)
+    # Gunicorn starts multiple workers; serialize PostgreSQL schema creation and
+    # additive migrations so two workers cannot both ALTER the same table at once.
+    if using_postgres():
+        conn.execute('SELECT pg_advisory_lock(7312503265)')
+    conn.execute('PRAGMA foreign_keys=ON')
     conn.executescript('''
     CREATE TABLE IF NOT EXISTS users(
       id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -106,7 +142,7 @@ def init_db():
       created_at TEXT NOT NULL, approved_at TEXT, last_login_at TEXT, onboarding_completed_at TEXT, token_balance INTEGER NOT NULL DEFAULT 0 CHECK(token_balance>=0));
     CREATE TABLE IF NOT EXISTS login_sessions(
       user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-      session_id TEXT NOT NULL, started_at REAL NOT NULL);
+      session_id TEXT NOT NULL, started_at REAL NOT NULL, last_activity_at REAL NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS owner_pin_attempts(
       ip_hash TEXT PRIMARY KEY, failed_attempts INTEGER NOT NULL DEFAULT 0,
       window_started_at TEXT NOT NULL, blocked_until TEXT, updated_at TEXT NOT NULL);
@@ -416,12 +452,18 @@ def init_db():
       payload_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_session_voice_signals ON tutor_session_voice_signals(session_id,id);
     """)
+    # Enforce case-insensitive usernames on PostgreSQL too (registration normalizes to lowercase).
+    conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_casefold ON users(LOWER(username))')
     conn.executemany('INSERT OR IGNORE INTO app_settings(key,value) VALUES(?,?)', [
       ('commercial_mode','0'),('token_price_fcfa','100'),('orange_money_number','54513398'),
       ('student_exchange_fee_percent','0'),('tutor_exchange_fee_percent','5'),
       ('commercial_commission_percent','0'),('permanent_course_publication_fee_tokens','10'),
       ('default_course_grant_count','3'),('course_submission_cost','10'),('tutor_session_room_retention_hours','72'),('tutor_session_evaluation_min_questions','5'),('tutor_session_homework_min_questions','10')])
     # Forward-compatible schema migration for existing installations.
+    login_session_columns={row[1] for row in conn.execute('PRAGMA table_info(login_sessions)').fetchall()}
+    if 'last_activity_at' not in login_session_columns:
+        conn.execute('ALTER TABLE login_sessions ADD COLUMN last_activity_at REAL NOT NULL DEFAULT 0')
+        conn.execute('UPDATE login_sessions SET last_activity_at=started_at WHERE last_activity_at=0')
     user_columns={row[1] for row in conn.execute('PRAGMA table_info(users)').fetchall()}
     if 'onboarding_completed_at' not in user_columns:
         conn.execute('ALTER TABLE users ADD COLUMN onboarding_completed_at TEXT')
@@ -441,10 +483,15 @@ def init_db():
     }.items():
         if col not in session_columns:
             conn.execute(f'ALTER TABLE tutor_sessions ADD COLUMN {col} {definition}')
-    # Backfill already-accepted sessions so an existing test deployment remains readable.
+    # Backfill already-accepted sessions. SQLite and PostgreSQL have different
+    # datetime functions, while these columns intentionally remain ISO-like text.
     conn.execute("UPDATE tutor_sessions SET lesson_started_at=accepted_at WHERE lesson_started_at='' AND accepted_at<>''")
-    conn.execute("UPDATE tutor_sessions SET lesson_ends_at=datetime(accepted_at, '+' || duration_hours || ' hours') WHERE lesson_ends_at='' AND accepted_at<>''")
-    conn.execute("UPDATE tutor_sessions SET student_room_expires_at=datetime(lesson_ends_at, '+72 hours') WHERE student_room_expires_at='' AND lesson_ends_at<>''")
+    if using_postgres():
+        conn.execute("UPDATE tutor_sessions SET lesson_ends_at=((accepted_at::timestamptz + make_interval(hours => duration_hours))::text) WHERE lesson_ends_at='' AND accepted_at<>''")
+        conn.execute("UPDATE tutor_sessions SET student_room_expires_at=((lesson_ends_at::timestamptz + interval '72 hours')::text) WHERE student_room_expires_at='' AND lesson_ends_at<>''")
+    else:
+        conn.execute("UPDATE tutor_sessions SET lesson_ends_at=datetime(accepted_at, '+' || duration_hours || ' hours') WHERE lesson_ends_at='' AND accepted_at<>''")
+        conn.execute("UPDATE tutor_sessions SET student_room_expires_at=datetime(lesson_ends_at, '+72 hours') WHERE student_room_expires_at='' AND lesson_ends_at<>''")
     conn.execute("UPDATE tutor_sessions SET pedagogical_stage='live' WHERE status='in_progress' AND pedagogical_stage='not_started' AND accepted_at<>''")
     payment_columns={row[1] for row in conn.execute('PRAGMA table_info(token_payment_requests)').fetchall()}
     if 'external_payment_verified' not in payment_columns:
@@ -478,10 +525,73 @@ def init_db():
     assignment_columns={row[1] for row in conn.execute('PRAGMA table_info(assignments)').fetchall()}
     if 'quiz_id' not in assignment_columns:
         conn.execute('ALTER TABLE assignments ADD COLUMN quiz_id INTEGER REFERENCES quizzes(id)')
+    # Live competition / duel rooms: additive migrations preserve existing test data.
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS duel_participants(
+      id INTEGER PRIMARY KEY,
+      duel_id INTEGER NOT NULL REFERENCES duels(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      side TEXT NOT NULL DEFAULT 'a' CHECK(side IN ('a','b')),
+      team_name TEXT NOT NULL DEFAULT '', joined_at TEXT NOT NULL,
+      UNIQUE(duel_id,user_id));
+    CREATE INDEX IF NOT EXISTS idx_duel_participants_side ON duel_participants(duel_id,side,joined_at);
+    CREATE TABLE IF NOT EXISTS duel_room_messages(
+      id INTEGER PRIMARY KEY, duel_id INTEGER NOT NULL REFERENCES duels(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      message TEXT NOT NULL, created_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_duel_room_messages ON duel_room_messages(duel_id,id);
+    CREATE TABLE IF NOT EXISTS competition_room_messages(
+      id INTEGER PRIMARY KEY, competition_id INTEGER NOT NULL REFERENCES competitions(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      message TEXT NOT NULL, created_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_competition_room_messages ON competition_room_messages(competition_id,id);
+    """)
+    for table, definitions in {
+      'competitions': {
+        'scheduled_start_at': "TEXT NOT NULL DEFAULT ''",
+        'started_at': "TEXT NOT NULL DEFAULT ''",
+        'duration_minutes': "INTEGER NOT NULL DEFAULT 30",
+        'max_participants': "INTEGER NOT NULL DEFAULT 100",
+        'team_size': "INTEGER NOT NULL DEFAULT 4",
+        'scoring_rule': "TEXT NOT NULL DEFAULT 'score_then_speed'",
+        'rules_text': "TEXT NOT NULL DEFAULT ''",
+        'room_code': "TEXT NOT NULL DEFAULT ''",
+      },
+      'competition_entries': {
+        'completion_seconds': "REAL NOT NULL DEFAULT 0",
+      },
+      'duels': {
+        'title': "TEXT NOT NULL DEFAULT ''",
+        'mode': "TEXT NOT NULL DEFAULT 'versus'",
+        'scheduled_start_at': "TEXT NOT NULL DEFAULT ''",
+        'started_at': "TEXT NOT NULL DEFAULT ''",
+        'duration_minutes': "INTEGER NOT NULL DEFAULT 15",
+        'max_per_team': "INTEGER NOT NULL DEFAULT 4",
+        'side_a_name': "TEXT NOT NULL DEFAULT 'Équipe A'",
+        'side_b_name': "TEXT NOT NULL DEFAULT 'Équipe B'",
+        'scoring_rule': "TEXT NOT NULL DEFAULT 'score_then_speed'",
+        'room_code': "TEXT NOT NULL DEFAULT ''",
+        'winner_side': "TEXT NOT NULL DEFAULT ''",
+      },
+    }.items():
+      existing={row[1] for row in conn.execute(f'PRAGMA table_info({table})').fetchall()}
+      for col, definition in definitions.items():
+        if col not in existing:
+          conn.execute(f'ALTER TABLE {table} ADD COLUMN {col} {definition}')
+    # Existing duels remain accessible in rooms after upgrade.
+    conn.execute("INSERT OR IGNORE INTO duel_participants(duel_id,user_id,side,team_name,joined_at) SELECT id,creator_id,'a','',created_at FROM duels")
+    conn.execute("INSERT OR IGNORE INTO duel_participants(duel_id,user_id,side,team_name,joined_at) SELECT id,opponent_id,'b','',created_at FROM duels WHERE opponent_id IS NOT NULL")
+    conn.execute("UPDATE duels SET title=(SELECT title FROM quizzes WHERE quizzes.id=duels.quiz_id) WHERE title='' OR title IS NULL")
     conn.execute('CREATE INDEX IF NOT EXISTS idx_competition_questions ON competition_questions(competition_id,position)')
-    conn.commit(); conn.close()
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_competition_schedule ON competitions(status,scheduled_start_at,started_at)')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_duel_schedule ON duels(status,scheduled_start_at,started_at)')
+    conn.commit()
+    if using_postgres():
+        conn.execute('SELECT pg_advisory_unlock(7312503265)')
+    conn.close()
 
 with app.app_context(): init_db()
+app.logger.info('Base de données active : %s', 'PostgreSQL via DATABASE_URL' if using_postgres() else 'SQLite local via VAGABOND_DB')
 
 def seed_starter_content(owner_id):
     """Seed a few carefully structured, editable starter courses for the first owner."""
@@ -681,7 +791,7 @@ def _deliver_web_push(subscription_id, subscription_json, payload, private_key, 
         status = getattr(exc, 'status_code', None) or getattr(getattr(exc, 'response', None), 'status_code', None)
         if status in (404, 410):
             try:
-                cleanup=sqlite3.connect(DB_PATH, timeout=5)
+                cleanup=connect_database(DB_PATH, timeout=5)
                 cleanup.execute('DELETE FROM push_subscriptions WHERE id=?', (subscription_id,))
                 cleanup.commit(); cleanup.close()
             except Exception:
@@ -754,19 +864,69 @@ def _with_tab_token(target, token):
 
 
 def activate_login_session(user_id, tab_token=None):
-    """Replace any other active login for this account and bind the login to one browser tab."""
-    session.clear()
-    sid = secrets.token_urlsafe(40)
-    tab_token = tab_token if _valid_tab_token(tab_token) else secrets.token_urlsafe(32)
-    started = time.time()
+    """Start one account session, or reuse it only from the same active browser session.
+
+    An unexpired session on another device is never replaced. The write lock makes the
+    check-and-create operation atomic so simultaneous login requests cannot both win.
+    Returns the session ID on success, or None when another active session owns the account.
+    """
     c = get_db()
-    c.execute('''INSERT INTO login_sessions(user_id,session_id,started_at) VALUES(?,?,?)
-                 ON CONFLICT(user_id) DO UPDATE SET session_id=excluded.session_id, started_at=excluded.started_at''',
-              (int(user_id), sid, started))
+    current_user_id = session.get('user_id')
+    current_sid = session.get('auth_session_id')
+    current_tab_token = session.get('auth_tab_session')
+    started = time.time()
+    c.execute('BEGIN IMMEDIATE')
+    active = c.execute('SELECT session_id,started_at,last_activity_at FROM login_sessions WHERE user_id=?',
+                       (int(user_id),)).fetchone()
+
+    if active:
+        try:
+            last_seen = float(active['last_activity_at'] or active['started_at'])
+        except (TypeError, ValueError):
+            last_seen = 0
+        active_expired = not last_seen or started - last_seen >= SESSION_TTL_SECONDS
+        same_session = (int(current_user_id or 0) == int(user_id) and bool(current_sid) and
+                        secrets.compare_digest(str(active['session_id']), str(current_sid)))
+        same_tab = (same_session and _valid_tab_token(current_tab_token) and _valid_tab_token(tab_token) and
+                    secrets.compare_digest(str(current_tab_token), str(tab_token)))
+        if not active_expired and not same_tab:
+            c.rollback()
+            return None
+        if active_expired:
+            c.execute('DELETE FROM login_sessions WHERE user_id=? AND session_id=?',
+                      (int(user_id), active['session_id']))
+        elif same_tab:
+            # Re-authentication in the already-bound tab reuses the original session.
+            # A different tab gets a different nonce and must not evict this tab.
+            c.execute('UPDATE login_sessions SET last_activity_at=? WHERE user_id=? AND session_id=?',
+                      (started, int(user_id), current_sid))
+            c.commit()
+            session['user_id'] = int(user_id)
+            session['auth_session_id'] = str(current_sid)
+            session['auth_tab_session'] = current_tab_token
+            session['auth_last_activity_at'] = started
+            session.setdefault('auth_started_at', started)
+            session.permanent = False
+            csrf_token()
+            return str(current_sid)
+
+    # If this browser is explicitly switching to a different account, release its old
+    # server-side session only when the cookie still carries that exact session ID.
+    if current_user_id and int(current_user_id) != int(user_id) and current_sid:
+        c.execute('DELETE FROM login_sessions WHERE user_id=? AND session_id=?',
+                  (int(current_user_id), str(current_sid)))
+
+    sid = secrets.token_urlsafe(40)
+    safe_tab_token = tab_token if _valid_tab_token(tab_token) else secrets.token_urlsafe(32)
+    c.execute('INSERT INTO login_sessions(user_id,session_id,started_at,last_activity_at) VALUES(?,?,?,?) '
+              'ON CONFLICT(user_id) DO UPDATE SET session_id=excluded.session_id, '
+              'started_at=excluded.started_at,last_activity_at=excluded.last_activity_at',
+              (int(user_id), sid, started, started))
     c.commit()
+    session.clear()
     session['user_id'] = int(user_id)
     session['auth_session_id'] = sid
-    session['auth_tab_session'] = tab_token
+    session['auth_tab_session'] = safe_tab_token
     session['auth_started_at'] = started
     session['auth_last_activity_at'] = started
     session.permanent = False
@@ -822,19 +982,22 @@ def load_user_and_check_csrf():
     if auth_user_id:
         sid = session.get('auth_session_id')
         last_activity = session.get('auth_last_activity_at', session.get('auth_started_at'))
-        active = get_db().execute('SELECT session_id,started_at FROM login_sessions WHERE user_id=?', (auth_user_id,)).fetchone()
+        active = get_db().execute('SELECT session_id,started_at,last_activity_at FROM login_sessions WHERE user_id=?', (auth_user_id,)).fetchone()
         invalid_reason = None
         try:
+            # The database timestamp is authoritative across requests/devices; the cookie
+            # timestamp remains a fallback for a malformed legacy row only.
+            last_activity = (active['last_activity_at'] or active['started_at']) if active else last_activity
             expired = (last_activity is None) or (time.time() - float(last_activity) >= SESSION_TTL_SECONDS)
         except (TypeError, ValueError):
             expired = True
-        if expired:
-            invalid_reason = 'Ta session a expiré après 5 minutes d’inactivité. Reconnecte-toi.'
-            if active and sid and secrets.compare_digest(str(active['session_id']), str(sid)):
-                get_db().execute('DELETE FROM login_sessions WHERE user_id=? AND session_id=?', (auth_user_id, sid))
-                get_db().commit()
+        if active and expired:
+            invalid_reason = 'Ta session a expiré après 30 minutes d’inactivité. Reconnecte-toi.'
+            get_db().execute('DELETE FROM login_sessions WHERE user_id=? AND session_id=?',
+                             (auth_user_id, active['session_id']))
+            get_db().commit()
         elif not sid or not active or not secrets.compare_digest(str(active['session_id']), str(sid)):
-            invalid_reason = 'Ce compte a été connecté sur une autre session. Cette session a été fermée.'
+            invalid_reason = 'Cette session n’est plus active. Reconnecte-toi. Si tu viens de tenter une autre connexion, la première session est conservée.'
 
         if invalid_reason:
             session.clear()
@@ -855,11 +1018,15 @@ def load_user_and_check_csrf():
             expected_tab = session.get('auth_tab_session', '')
             tab_valid = (_valid_tab_token(tab_candidate) and _valid_tab_token(expected_tab) and
                          secrets.compare_digest(str(tab_candidate), str(expected_tab)))
-            tab_check_applies = (not app.testing and request.endpoint != 'static' and
-                                 not request.path.startswith('/static/') and request.endpoint != 'login')
+            # Service workers must be fetched without redirects and are not user-specific.
+            # A browser requests /sw.js outside the page's URL, so it cannot carry the
+            # per-tab query token. Applying the tab gate here redirects the JavaScript
+            # request to /login, which makes navigator.serviceWorker.register() fail.
+            tab_check_applies = (not app.testing and request.endpoint not in {'static', 'login', 'service_worker'} and
+                                 not request.path.startswith('/static/'))
             if tab_check_applies and not tab_valid:
-                # Do not clear the cookie: cookies are shared between tabs. Return only this
-                # request to login; logging in there rotates login_sessions and invalidates the old tab.
+                # Do not clear the cookie here: cookies are shared between tabs. Require a fresh
+                # login flow for this tab; an active account session on another device cannot be replaced.
                 g.user = None
                 flash('Pour ta sécurité, connecte-toi dans ce nouvel onglet. Un seul onglet/session peut rester actif pour ce compte.', 'warning')
                 if request.path.startswith('/api/') or request.is_json or request.accept_mimetypes.best == 'application/json':
@@ -876,8 +1043,12 @@ def load_user_and_check_csrf():
             else:
                 g.user = get_db().execute('SELECT * FROM users WHERE id=?', (auth_user_id,)).fetchone()
             if g.user is None and request.endpoint != 'login':
-                get_db().execute('DELETE FROM login_sessions WHERE user_id=?', (auth_user_id,))
-                get_db().commit()
+                # An obsolete browser cookie must only clean up its own matching session.
+                # Never delete the newer active session belonging to another device.
+                if sid:
+                    get_db().execute('DELETE FROM login_sessions WHERE user_id=? AND session_id=?',
+                                     (auth_user_id, str(sid)))
+                    get_db().commit()
             elif g.user is not None:
                 # Polling must not keep an unattended account alive indefinitely. Only normal
                 # navigations/actions update activity; a dedicated endpoint handles user activity.
@@ -885,7 +1056,11 @@ def load_user_and_check_csrf():
                           (request.path.startswith('/api/tutor-sessions/') and
                            (request.path.endswith('/messages') or request.path.endswith('/voice-signals') or request.path.endswith('/status'))))
                 if not exempt:
-                    session['auth_last_activity_at'] = time.time()
+                    activity_at = time.time()
+                    session['auth_last_activity_at'] = activity_at
+                    get_db().execute('UPDATE login_sessions SET last_activity_at=? WHERE user_id=? AND session_id=?',
+                                     (activity_at, int(auth_user_id), str(sid)))
+                    get_db().commit()
 
     if g.user is not None and g.user['role'] != 'owner':
         ban=get_db().execute('SELECT expires_at FROM temporary_bans WHERE user_id=?',(g.user['id'],)).fetchone()
@@ -1381,7 +1556,7 @@ def register():
                     flash('L’assistant d’admission a accepté ta demande comme '+ROLES.get(requested, requested)+'. Tu peux consulter ce statut sans ouvrir de session, puis te connecter séparément.', 'success')
                     return redirect(url_for('track_registration', username=username))
             except sqlite3.IntegrityError:
-                c.rollback(); flash('Cet identifiant est déjà utilisé.', 'danger')
+                c.rollback(); flash('Pour votre sécurité, cet identifiant est déjà utilisé. Choisis un autre identifiant pour créer ton compte.', 'danger')
     owner_exists=c.execute("SELECT 1 FROM users WHERE role='owner' LIMIT 1").fetchone() is not None
     return render_template('auth.html', mode='register', owner_available=(not owner_exists), owner_pin_configured=owner_registration_pin_ready())
 
@@ -1396,9 +1571,12 @@ def login():
         elif user['status']=='suspended': flash('Ce compte est suspendu. Contacte le propriétaire.', 'danger')
         elif user['status']!='approved': flash('Ton compte attend encore l’approbation du propriétaire.', 'warning')
         else:
-            activate_login_session(user['id'], request.form.get('tab_nonce'))
+            active_sid = activate_login_session(user['id'], request.form.get('tab_nonce'))
+            if not active_sid:
+                flash('Ce compte est déjà actif sur un autre appareil ou navigateur. La première session est conservée. Déconnecte-toi depuis l’appareil déjà connecté ou attends 30 minutes d’inactivité avant de réessayer.', 'warning')
+                return render_template('auth.html', mode='login'), 409
             get_db().execute('UPDATE users SET last_login_at=? WHERE id=?',(now(),user['id']))
-            log_action('login','user',user['id'],'Connexion réussie; session unique par compte et onglet dédié')
+            log_action('login','user',user['id'],'Connexion réussie; session unique par compte, session active non remplacée')
             get_db().commit()
             target = safe_redirect_target(request.args.get('next'))
             return redirect(_with_tab_token(target, session.get('auth_tab_session','')))
@@ -1889,9 +2067,19 @@ def take_quiz(attempt_id):
     if a['user_id']!=g.user['id'] and g.user['role'] not in ('owner','admin') and a['teacher_id']!=g.user['id']: abort(403)
     if a['status']!='in_progress': return redirect(url_for('attempt_result',attempt_id=attempt_id))
     if not a['opened']:
-        c.execute('UPDATE attempts SET opened=1,started_at=? WHERE id=? AND opened=0',(now(),attempt_id)); c.commit()
+        if a['duel_id']:
+            # A duel attempt uses the shared official start; opening the quiz later must not reset the clock.
+            c.execute('UPDATE attempts SET opened=1 WHERE id=? AND opened=0',(attempt_id,))
+        else:
+            c.execute('UPDATE attempts SET opened=1,started_at=? WHERE id=? AND opened=0',(now(),attempt_id))
+        c.commit()
         a=c.execute('SELECT a.*,q.title,q.instructions,q.duration_minutes,q.pass_percent,c.title AS course_title,c.teacher_id,c.status AS course_status,c.access_type,c.token_cost FROM attempts a JOIN quizzes q ON q.id=a.quiz_id JOIN courses c ON c.id=q.course_id WHERE a.id=?',(attempt_id,)).fetchone()
     deadline=parse_dt(a['started_at'])+timedelta(minutes=a['duration_minutes'])
+    if a['duel_id']:
+        race=c.execute('SELECT started_at,duration_minutes FROM duels WHERE id=?',(a['duel_id'],)).fetchone()
+        race_start=utc_datetime(race['started_at']) if race else None
+        if race_start:
+            deadline=race_start+timedelta(minutes=max(1,int(race['duration_minutes'] or a['duration_minutes'])))
     expired=datetime.now(timezone.utc) >= deadline
     questions=c.execute('SELECT * FROM questions WHERE quiz_id=? ORDER BY position,id',(a['quiz_id'],)).fetchall()
     if request.method=='POST' or expired:
@@ -1931,25 +2119,90 @@ def take_quiz(attempt_id):
     remaining=max(0,int((deadline-datetime.now(timezone.utc)).total_seconds()))
     return render_template('take_quiz.html',attempt=a,questions=qdata,remaining=remaining)
 
-def update_duel_after_attempt(c,duel_id,user_id,attempt_id):
+def finish_duel_if_ready(c, duel_id):
     duel=c.execute('SELECT * FROM duels WHERE id=?',(duel_id,)).fetchone()
-    if not duel or duel['status'] in ('completed','cancelled'): return
-    submitted=c.execute("SELECT * FROM attempts WHERE duel_id=? AND status IN ('submitted','expired') ORDER BY submitted_at",(duel_id,)).fetchall()
-    if len(submitted)<2: return
-    winner=None
-    if submitted[0]['percent']>submitted[1]['percent']: winner=submitted[0]['user_id']
-    elif submitted[1]['percent']>submitted[0]['percent']: winner=submitted[1]['user_id']
-    # Tie: no token reward; retain the completed duel for transparency.
-    c.execute("UPDATE duels SET status='completed',winner_id=?,completed_at=? WHERE id=?",(winner,now(),duel_id))
-    if winner:
-        award_xp(winner,15,'duel_win','duel',duel_id)
-    if winner and duel['reward_tokens']>0:
-        try:
-            c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',
-                (winner,duel['reward_tokens'],'duel_win','duel',duel_id,now()))
-            c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(duel['reward_tokens'],winner))
-        except sqlite3.IntegrityError: pass
-    log_action('duel_completed','duel',duel_id,f'winner={winner or "tie"}')
+    if not duel or duel['status'] in ('completed','cancelled') or not duel['started_at']: return
+    participants=c.execute('SELECT * FROM duel_participants WHERE duel_id=? ORDER BY joined_at,id',(duel_id,)).fetchall()
+    if not participants:
+        attempts=c.execute("SELECT * FROM attempts WHERE duel_id=? ORDER BY submitted_at",(duel_id,)).fetchall()
+        participants=[{'user_id':a['user_id'],'side':'a' if i==0 else 'b','team_name':''} for i,a in enumerate(attempts)]
+    attempts_by_user={r['user_id']:r for r in c.execute('SELECT * FROM attempts WHERE duel_id=?',(duel_id,)).fetchall()}
+    if len(participants)<2 or any(p['user_id'] not in attempts_by_user or attempts_by_user[p['user_id']]['status'] not in ('submitted','expired') for p in participants): return
+    values=[]
+    for part in participants:
+        a=attempts_by_user[part['user_id']]
+        try: score=float(a['percent'] or 0)
+        except (TypeError,ValueError): score=0.0
+        seconds=elapsed_seconds(a['started_at'],a['submitted_at']) if a['submitted_at'] else float(duel['duration_minutes'] or 15)*60
+        values.append({'user_id':part['user_id'],'side':part['side'] or 'a','team_name':part['team_name'] or '', 'score':score,'seconds':seconds})
+    winner=None; winner_side=''; winner_users=[]
+    if duel['mode']=='team':
+        sides=[]
+        for side in ('a','b'):
+            members=[v for v in values if v['side']==side]
+            if members:
+                sides.append({'side':side,'members':members,'score':sum(v['score'] for v in members)/len(members),'seconds':sum(v['seconds'] for v in members)/len(members)})
+        if len(sides)==2:
+            sides.sort(key=lambda x:(-x['score'],x['seconds']))
+            if abs(sides[0]['score']-sides[1]['score'])<1e-9 and abs(sides[0]['seconds']-sides[1]['seconds'])<1e-9:
+                winner_side=''
+            else:
+                winner_side=sides[0]['side']; winner_users=[v['user_id'] for v in sides[0]['members']]; winner=winner_users[0] if winner_users else None
+    else:
+        values.sort(key=lambda x:(-x['score'],x['seconds']))
+        if len(values)>=2 and (abs(values[0]['score']-values[1]['score'])>=1e-9 or abs(values[0]['seconds']-values[1]['seconds'])>=1e-9):
+            winner=values[0]['user_id']; winner_side=values[0]['side']; winner_users=[winner]
+    c.execute("UPDATE duels SET status='completed',winner_id=?,winner_side=?,completed_at=? WHERE id=?",(winner,winner_side,now(),duel_id))
+    for uid in winner_users:
+        award_xp(uid,15,'duel_win','duel',duel_id)
+        if duel['reward_tokens']>0:
+            try:
+                c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(uid,duel['reward_tokens'],'duel_win','duel',duel_id,now()))
+                c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(duel['reward_tokens'],uid))
+            except sqlite3.IntegrityError: pass
+    log_action('duel_completed','duel',duel_id,f'winner_side={winner_side or "tie"}; winner={winner or "tie"}')
+    for part in participants:
+        msg='Le duel est terminé : victoire !' if part['user_id'] in winner_users else ('Le duel est terminé : égalité.' if not winner_side else 'Le duel est terminé. Consulte le classement dans le salon.')
+        try: create_notification(c,part['user_id'],'duel_result','Résultat du duel',msg,url_for('duel_room',duel_id=duel_id),f'duel-result:{duel_id}:{part["user_id"]}')
+        except Exception: pass
+
+def update_duel_after_attempt(c,duel_id,user_id,attempt_id):
+    # One authoritative evaluator handles both classic 1-v-1 and team matches.
+    finish_duel_if_ready(c,duel_id)
+
+def duel_participant(c, duel_id, user_id):
+    return c.execute('SELECT * FROM duel_participants WHERE duel_id=? AND user_id=?',(duel_id,user_id)).fetchone()
+
+def duel_live_payload(c, duel):
+    if duel['started_at'] and duel['status']=='active':
+        left=seconds_left(duel['started_at'],duel['duration_minutes'])
+        if left==0:
+            rows=c.execute("SELECT * FROM attempts WHERE duel_id=? AND status='in_progress'",(duel['id'],)).fetchall()
+            for attempt in rows:
+                c.execute("UPDATE attempts SET status='expired',submitted_at=?,score=COALESCE(score,0),percent=COALESCE(percent,0),passed=0,submit_reason='timeout' WHERE id=? AND status='in_progress'",(now(),attempt['id']))
+            finish_duel_if_ready(c,duel['id'])
+            c.commit()
+            duel=c.execute('SELECT * FROM duels WHERE id=?',(duel['id'],)).fetchone()
+    else: left=None
+    participants=c.execute('''SELECT p.user_id,p.side,p.team_name,p.joined_at,u.display_name,
+      a.id AS attempt_id,a.status AS attempt_status,a.percent,a.submitted_at,a.started_at AS attempt_started_at
+      FROM duel_participants p JOIN users u ON u.id=p.user_id
+      LEFT JOIN attempts a ON a.duel_id=p.duel_id AND a.user_id=p.user_id
+      WHERE p.duel_id=? ORDER BY p.side,p.joined_at,p.id''',(duel['id'],)).fetchall()
+    standings=[]
+    if duel['mode']=='team':
+        for side in ('a','b'):
+            rows=[dict(x) for x in participants if x['side']==side]
+            if rows:
+                scored=[float(x['percent'] or 0) for x in rows if x['attempt_status'] in ('submitted','expired')]
+                times=[elapsed_seconds(x['attempt_started_at'],x['submitted_at']) for x in rows if x['submitted_at']]
+                standings.append({'side':side,'name':duel['side_a_name'] if side=='a' else duel['side_b_name'],'participants':len(rows),'score':round(sum(scored)/len(scored),2) if scored else None,'seconds':round(sum(times)/len(times),1) if times else None})
+    else:
+        for x in participants:
+            standings.append({'side':x['side'],'user_id':x['user_id'],'name':x['display_name'],'participants':1,'score':round(float(x['percent'] or 0),2) if x['attempt_status'] in ('submitted','expired') else None,'seconds':round(elapsed_seconds(x['attempt_started_at'],x['submitted_at']),1) if x['submitted_at'] else None})
+    standings.sort(key=lambda x:(x['score'] is None,-(x['score'] or 0),x['seconds'] if x['seconds'] is not None else float('inf'),x['name'].casefold()))
+    messages=c.execute('SELECT m.id,m.message,m.created_at,u.display_name FROM duel_room_messages m JOIN users u ON u.id=m.user_id WHERE m.duel_id=? ORDER BY m.id DESC LIMIT 60',(duel['id'],)).fetchall()
+    return {'id':duel['id'],'title':duel['title'],'status':duel['status'],'mode':duel['mode'],'scheduled_start_at':duel['scheduled_start_at'],'started_at':duel['started_at'],'duration_minutes':duel['duration_minutes'],'seconds_left':left,'winner_id':duel['winner_id'],'winner_side':duel['winner_side'],'participants':[dict(x) for x in participants],'standings':standings,'messages':[dict(x) for x in reversed(messages)]}
 
 @app.route('/attempts/<int:attempt_id>/result')
 @login_required
@@ -1981,8 +2234,17 @@ def my_results():
 @app.route('/duels')
 @login_required
 def duels():
-    c=get_db(); open_duels=c.execute("SELECT d.*,q.title AS quiz_title,u.display_name AS creator_name FROM duels d JOIN quizzes q ON q.id=d.quiz_id JOIN users u ON u.id=d.creator_id WHERE d.status='open' AND d.creator_id<>? ORDER BY d.created_at DESC",(g.user['id'],)).fetchall()
-    mine=c.execute('SELECT d.*,q.title AS quiz_title,u.display_name AS creator_name FROM duels d JOIN quizzes q ON q.id=d.quiz_id JOIN users u ON u.id=d.creator_id WHERE d.creator_id=? OR d.opponent_id=? ORDER BY d.id DESC LIMIT 30',(g.user['id'],g.user['id'])).fetchall()
+    c=get_db()
+    open_duels=c.execute('''SELECT d.*,q.title AS quiz_title,u.display_name AS creator_name,
+      (SELECT COUNT(*) FROM duel_participants p WHERE p.duel_id=d.id) AS participant_count
+      FROM duels d JOIN quizzes q ON q.id=d.quiz_id JOIN users u ON u.id=d.creator_id
+      WHERE d.status IN ('open','active') AND d.started_at='' AND d.creator_id<>?
+      AND NOT EXISTS(SELECT 1 FROM duel_participants p WHERE p.duel_id=d.id AND p.user_id=?)
+      ORDER BY d.scheduled_start_at,d.created_at DESC''',(g.user['id'],g.user['id'])).fetchall()
+    mine=c.execute('''SELECT DISTINCT d.*,q.title AS quiz_title,u.display_name AS creator_name,
+      (SELECT COUNT(*) FROM duel_participants p WHERE p.duel_id=d.id) AS participant_count
+      FROM duels d JOIN quizzes q ON q.id=d.quiz_id JOIN users u ON u.id=d.creator_id
+      JOIN duel_participants mine ON mine.duel_id=d.id AND mine.user_id=? ORDER BY d.id DESC LIMIT 50''',(g.user['id'],)).fetchall()
     quizzes=c.execute("SELECT q.*,c.title AS course_title FROM quizzes q JOIN courses c ON c.id=q.course_id WHERE q.status='published' AND c.status='published' AND c.access_type='open' ORDER BY c.title,q.title").fetchall()
     return render_template('duels.html',open_duels=open_duels,mine=mine,quizzes=quizzes)
 
@@ -1991,38 +2253,131 @@ def duels():
 def create_duel():
     try: quiz_id=int(request.form.get('quiz_id','0'))
     except ValueError: abort(400)
-    c=get_db(); quiz=c.execute("SELECT q.*,c.status AS course_status,c.access_type,c.teacher_id,c.token_cost FROM quizzes q JOIN courses c ON c.id=q.course_id WHERE q.id=? AND q.status='published'",(quiz_id,)).fetchone()
-    if not quiz or quiz['course_status']!='published' or quiz['access_type']!='open': flash('Cette évaluation n’est pas disponible pour un duel.', 'danger')
-    elif c.execute('SELECT 1 FROM attempts WHERE quiz_id=? AND user_id=? AND status=\'in_progress\'',(quiz_id,g.user['id'])).fetchone(): flash('Termine ton évaluation en cours avant de créer un duel.', 'warning')
+    mode=request.form.get('mode','versus')
+    if mode not in ('versus','team'): abort(400)
+    scheduled=schedule_to_utc(request.form.get('scheduled_start_at',''))
+    if scheduled is None: flash('Vérifie l’heure de début choisie.','danger'); return redirect(url_for('duels'))
+    try:
+        duration=max(2,min(180,int(request.form.get('duration_minutes','15'))))
+        max_team=max(2,min(20,int(request.form.get('max_per_team','4'))))
+    except ValueError: abort(400)
+    title=request.form.get('title','').strip()[:140]
+    side_a=request.form.get('side_a_name','').strip()[:80] or 'Équipe A'
+    side_b=request.form.get('side_b_name','').strip()[:80] or 'Équipe B'
+    c=get_db(); quiz=c.execute("SELECT q.*,c.status AS course_status,c.access_type FROM quizzes q JOIN courses c ON c.id=q.course_id WHERE q.id=? AND q.status='published'",(quiz_id,)).fetchone()
+    if not quiz or quiz['course_status']!='published' or quiz['access_type']!='open':
+        flash('Cette évaluation n’est pas disponible pour un duel.','danger')
+    elif c.execute("SELECT 1 FROM attempts WHERE quiz_id=? AND user_id=? AND status='in_progress'",(quiz_id,g.user['id'])).fetchone():
+        flash('Termine ton évaluation en cours avant de créer un duel.','warning')
     else:
-        cur=c.execute('INSERT INTO duels(quiz_id,creator_id,status,created_at) VALUES(?,?,?,?)',(quiz_id,g.user['id'],'open',now()))
-        log_action('duel_created','duel',cur.lastrowid,'Défi ouvert'); c.commit(); flash('Défi créé. Un autre étudiant peut le rejoindre.', 'success')
+        if not title: title=f"{'Défi par équipes' if mode=='team' else 'Duel'} · {quiz['title']}"
+        scheduled=scheduled or now()
+        cur=c.execute('''INSERT INTO duels(quiz_id,creator_id,status,created_at,title,mode,scheduled_start_at,duration_minutes,max_per_team,side_a_name,side_b_name,scoring_rule,room_code)
+          VALUES(?,?,?, ?,?,?,?,?,?,?,?,?,?)''',(quiz_id,g.user['id'],'open',now(),title,mode,scheduled,duration,max_team,side_a,side_b,'score_then_speed',secrets.token_hex(3).upper()))
+        duel_id=cur.lastrowid
+        c.execute('INSERT INTO duel_participants(duel_id,user_id,side,team_name,joined_at) VALUES(?,?,?,?,?)',(duel_id,g.user['id'],'a',side_a if mode=='team' else '',now()))
+        log_action('duel_created','duel',duel_id,f'mode={mode}; scheduled={scheduled}; duration={duration}')
+        c.commit(); flash('Salon créé. Partage le défi : les participants y entrent avant le lancement du responsable.','success')
+        return redirect(url_for('duel_room',duel_id=duel_id))
     return redirect(url_for('duels'))
 
 @app.route('/duels/<int:duel_id>/join', methods=['POST'])
 @login_required
 def join_duel(duel_id):
-    c=get_db(); duel=c.execute('SELECT d.*,q.title,q.duration_minutes,q.max_attempts,q.status AS quiz_status,c.status AS course_status,c.access_type FROM duels d JOIN quizzes q ON q.id=d.quiz_id JOIN courses c ON c.id=q.course_id WHERE d.id=?',(duel_id,)).fetchone()
-    if not duel or duel['status']!='open' or duel['creator_id']==g.user['id'] or duel['quiz_status']!='published' or duel['course_status']!='published': abort(404)
-    if duel['access_type']!='open': abort(403)
-    updated=c.execute("UPDATE duels SET opponent_id=?,status='active' WHERE id=? AND status='open'",(g.user['id'],duel_id))
-    if updated.rowcount==0: flash('Ce duel a déjà été rejoint.', 'warning'); return redirect(url_for('duels'))
-    quiz_id = c.execute('SELECT quiz_id FROM duels WHERE id=?',(duel_id,)).fetchone()[0]
-    for uid in (duel['creator_id'],g.user['id']):
-        cur=c.execute('INSERT INTO attempts(quiz_id,user_id,duel_id,started_at) VALUES(?,?,?,?)',(quiz_id,uid,duel_id,now()))
-        log_action('duel_attempt_created','attempt',cur.lastrowid,f'duel={duel_id}')
-    c.commit()
-    my=c.execute('SELECT id FROM attempts WHERE duel_id=? AND user_id=?',(duel_id,g.user['id'])).fetchone()
-    flash('Duel lancé. Les deux participants ont une tentative indépendante.', 'success'); return redirect(url_for('take_quiz',attempt_id=my['id']))
+    c=get_db()
+    try:
+        c.execute('BEGIN IMMEDIATE')
+        duel=c.execute('SELECT d.*,q.title AS quiz_title,q.status AS quiz_status,c.status AS course_status,c.access_type FROM duels d JOIN quizzes q ON q.id=d.quiz_id JOIN courses c ON c.id=q.course_id WHERE d.id=?',(duel_id,)).fetchone()
+        if not duel or duel['status'] not in ('open','active') or duel['started_at'] or duel['creator_id']==g.user['id'] or duel['quiz_status']!='published' or duel['course_status']!='published':
+            c.rollback(); abort(404)
+        if duel['access_type']!='open': c.rollback(); abort(403)
+        if duel_participant(c,duel_id,g.user['id']):
+            c.commit(); return redirect(url_for('duel_room',duel_id=duel_id))
+        side=request.form.get('side','b').lower()
+        if side not in ('a','b'): side='b'
+        members=c.execute('SELECT side,COUNT(*) AS n FROM duel_participants WHERE duel_id=? GROUP BY side',(duel_id,)).fetchall()
+        counts={x['side']:x['n'] for x in members}
+        if duel['mode']=='versus':
+            if sum(counts.values())>=2: c.rollback(); flash('Ce duel oppose déjà deux participants.','warning'); return redirect(url_for('duels'))
+            side='b'
+        elif counts.get(side,0)>=int(duel['max_per_team']):
+            c.rollback(); flash('Cette équipe a atteint sa capacité maximale. Choisis l’autre équipe.','warning'); return redirect(url_for('duels'))
+        team_name=(duel['side_a_name'] if side=='a' else duel['side_b_name']) if duel['mode']=='team' else ''
+        c.execute('INSERT INTO duel_participants(duel_id,user_id,side,team_name,joined_at) VALUES(?,?,?,?,?)',(duel_id,g.user['id'],side,team_name,now()))
+        if side=='b' and duel['opponent_id'] is None: c.execute('UPDATE duels SET opponent_id=? WHERE id=?',(g.user['id'],duel_id))
+        c.execute("UPDATE duels SET status='active' WHERE id=? AND status='open'",(duel_id,))
+        log_action('duel_participant_joined','duel',duel_id,f'user={g.user["id"]}; side={side}')
+        c.commit();
+        if duel['mode']=='team': flash(f'Tu as rejoint {team_name}. Le responsable lancera le défi à l’heure prévue.','success')
+        else: flash('Tu as rejoint le duel. Le responsable lancera le chronomètre.','success')
+        return redirect(url_for('duel_room',duel_id=duel_id))
+    except Exception:
+        try: c.rollback()
+        except Exception: pass
+        raise
 
 @app.route('/duels/<int:duel_id>/start', methods=['POST'])
 @login_required
 def start_own_duel(duel_id):
-    c=get_db(); duel=c.execute("SELECT * FROM duels WHERE id=? AND creator_id=? AND status='active'",(duel_id,g.user['id'])).fetchone()
+    c=get_db(); duel=c.execute("SELECT * FROM duels WHERE id=? AND creator_id=? AND status IN ('open','active')",(duel_id,g.user['id'])).fetchone()
     if not duel: abort(404)
-    a=c.execute('SELECT id FROM attempts WHERE duel_id=? AND user_id=?',(duel_id,g.user['id'])).fetchone()
-    if not a: abort(404)
-    return redirect(url_for('take_quiz',attempt_id=a['id']))
+    if duel['started_at']:
+        flash('Le défi a déjà été lancé.','info'); return redirect(url_for('duel_room',duel_id=duel_id))
+    scheduled=utc_datetime(duel['scheduled_start_at'])
+    if scheduled and datetime.now(timezone.utc)<scheduled:
+        flash('Le défi ne peut pas commencer avant l’heure programmée.','warning'); return redirect(url_for('duel_room',duel_id=duel_id))
+    participants=c.execute('SELECT * FROM duel_participants WHERE duel_id=? ORDER BY joined_at,id',(duel_id,)).fetchall()
+    sides={side:sum(1 for p in participants if p['side']==side) for side in ('a','b')}
+    if len(participants)<2 or (duel['mode']=='team' and (sides['a']<1 or sides['b']<1)):
+        flash('Il faut au moins deux participants ; un défi par équipes doit avoir des membres dans les deux équipes.','warning'); return redirect(url_for('duel_room',duel_id=duel_id))
+    start=now()
+    claimed=c.execute("UPDATE duels SET status='active',started_at=? WHERE id=? AND started_at='' AND status IN ('open','active')",(start,duel_id))
+    if claimed.rowcount==0:
+        c.commit(); flash('Le défi a déjà été lancé par le responsable.','info'); return redirect(url_for('duel_room',duel_id=duel_id))
+    for participant in participants:
+        exists=c.execute('SELECT id FROM attempts WHERE duel_id=? AND user_id=?',(duel_id,participant['user_id'])).fetchone()
+        if not exists:
+            cur=c.execute('INSERT INTO attempts(quiz_id,user_id,duel_id,started_at) VALUES(?,?,?,?)',(duel['quiz_id'],participant['user_id'],duel_id,start))
+            log_action('duel_attempt_created','attempt',cur.lastrowid,f'duel={duel_id}')
+        try: create_notification(c,participant['user_id'],'duel_started','Le défi a commencé',f'Le responsable a lancé « {duel["title"]} ». Le chronomètre de {duel["duration_minutes"]} minutes est démarré.',url_for('duel_room',duel_id=duel_id),f'duel-started:{duel_id}:{participant["user_id"]}')
+        except Exception: pass
+    log_action('duel_started','duel',duel_id,f'duration={duel["duration_minutes"]}; participants={len(participants)}')
+    c.commit(); flash('Chronomètre lancé. Tous les participants partagent la même heure officielle de départ.','success')
+    return redirect(url_for('duel_room',duel_id=duel_id))
+
+@app.route('/duels/<int:duel_id>/room')
+@login_required
+def duel_room(duel_id):
+    c=get_db(); duel=c.execute('SELECT d.*,q.title AS quiz_title FROM duels d JOIN quizzes q ON q.id=d.quiz_id WHERE d.id=?',(duel_id,)).fetchone()
+    if not duel or not duel_participant(c,duel_id,g.user['id']): abort(404)
+    payload=duel_live_payload(c,duel)
+    duel=c.execute('SELECT d.*,q.title AS quiz_title FROM duels d JOIN quizzes q ON q.id=d.quiz_id WHERE d.id=?',(duel_id,)).fetchone()
+    participants=c.execute('''SELECT p.*,u.display_name FROM duel_participants p JOIN users u ON u.id=p.user_id WHERE p.duel_id=? ORDER BY p.side,p.joined_at,p.id''',(duel_id,)).fetchall()
+    attempt=c.execute('SELECT id,status FROM attempts WHERE duel_id=? AND user_id=? ORDER BY id DESC LIMIT 1',(duel_id,g.user['id'])).fetchone()
+    response=make_response(render_template('duel_room.html',duel=duel,participants=participants,attempt=attempt,payload=payload))
+    response.headers['Cache-Control']='no-store, private, max-age=0'
+    return response
+
+@app.route('/duels/<int:duel_id>/state')
+@login_required
+def duel_state(duel_id):
+    c=get_db(); duel=c.execute('SELECT * FROM duels WHERE id=?',(duel_id,)).fetchone()
+    if not duel or not duel_participant(c,duel_id,g.user['id']): abort(404)
+    payload=duel_live_payload(c,duel); c.commit()
+    response=jsonify(payload); response.headers['Cache-Control']='no-store, private, max-age=0'; return response
+
+@app.route('/duels/<int:duel_id>/room/messages', methods=['POST'])
+@login_required
+def duel_room_message(duel_id):
+    c=get_db(); duel=c.execute('SELECT id,status FROM duels WHERE id=?',(duel_id,)).fetchone()
+    if not duel or not duel_participant(c,duel_id,g.user['id']): abort(404)
+    message=request.form.get('message','').strip()
+    if not message or len(message)>500:
+        if request.accept_mimetypes.best=='application/json': return jsonify({'ok':False,'error':'Message de 1 à 500 caractères requis.'}),400
+        flash('Le message doit contenir entre 1 et 500 caractères.','warning'); return redirect(url_for('duel_room',duel_id=duel_id))
+    cur=c.execute('INSERT INTO duel_room_messages(duel_id,user_id,message,created_at) VALUES(?,?,?,?)',(duel_id,g.user['id'],message,now()))
+    log_action('duel_room_message','duel',duel_id,f'message_id={cur.lastrowid}'); c.commit()
+    return jsonify({'ok':True,'id':cur.lastrowid})
 
 @app.route('/tokens')
 @login_required
@@ -2432,17 +2787,38 @@ def export_activity():
 @app.route('/admin/backup', methods=['POST'])
 @roles_required('owner')
 def backup_database():
-    # SQLite backup API gives a consistent snapshot even if the application is open.
-    filename=f'campus_numerique_backup_{datetime.now().strftime("%Y%m%d_%H%M%S")}.sqlite3'; destination=DATA/filename
-    source=get_db(); target=sqlite3.connect(destination)
-    source.backup(target); target.close(); log_action('database_backup_created','backup',None,filename); source.commit()
+    source=get_db()
+    stamp=datetime.now().strftime('%Y%m%d_%H%M%S')
+    if using_postgres():
+        # A portable JSON snapshot is used on PostgreSQL; SQLite's .backup API
+        # is not available for a server database connection.
+        filename=f'campus_numerique_backup_{stamp}.json'
+        destination=DATA/filename
+        table_rows=source.execute("SELECT table_name FROM information_schema.tables WHERE table_schema=current_schema() AND table_type='BASE TABLE' ORDER BY table_name").fetchall()
+        snapshot={'format':'campus-numerique-postgresql-json-v1','generated_at':now(),'tables':{}}
+        for table_row in table_rows:
+            table_name=str(table_row['table_name'])
+            if not re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_]*',table_name):
+                continue
+            rows=source.execute(f' SELECT * FROM "{table_name}"').fetchall()
+            snapshot['tables'][table_name]=[dict(row) for row in rows]
+        destination.write_text(json.dumps(snapshot,ensure_ascii=False,default=str,separators=(',',':')),encoding='utf-8')
+    else:
+        # SQLite backup API gives a consistent snapshot even if the application is open.
+        filename=f'campus_numerique_backup_{stamp}.sqlite3'; destination=DATA/filename
+        target=sqlite3.connect(destination)
+        source.backup(target); target.close()
+    log_action('database_backup_created','backup',None,filename); source.commit()
     return send_file(destination,as_attachment=True,download_name=filename)
 
 @app.route('/health')
 def health():
     # Minimal liveness check; does not disclose users, paths, versions or database content.
-    try: get_db().execute('SELECT 1').fetchone(); return {'status':'ok'},200
-    except sqlite3.Error: return {'status':'unavailable'},503
+    try:
+        get_db().execute('SELECT 1').fetchone()
+        return {'status':'ok','database':'postgresql' if using_postgres() else 'sqlite'},200
+    except sqlite3.Error:
+        return {'status':'unavailable'},503
 
 
 def award_xp(user_id, amount, reason, ref_type, ref_id):
@@ -3393,6 +3769,55 @@ def progression():
     if xp>=1000: badges.append('Expert du campus')
     return render_template('progression.html',xp=xp,ranking=ranking,history=history,level=level,next_xp=next_xp,badges=badges)
 
+def competition_is_manager(comp):
+    return bool(g.user and (g.user['role'] in ('owner','admin') or comp['created_by']==g.user['id']))
+
+def competition_rankings(c, competition_id, kind):
+    rows=c.execute('''SELECT e.*,u.display_name FROM competition_entries e JOIN users u ON u.id=e.user_id
+      WHERE e.competition_id=? ORDER BY e.score DESC,e.completion_seconds,e.joined_at''',(competition_id,)).fetchall()
+    items=[dict(r) for r in rows]
+    if kind!='team':
+        for item in items:
+            item['rank_score']=float(item['score'] or 0) if item['submitted_at'] else None
+            item['rank_seconds']=float(item['completion_seconds'] or 0) if item['submitted_at'] else None
+            item['rank_name']=item['display_name']
+            item['member_count']=1
+        items.sort(key=lambda x:(x['rank_score'] is None,-(x['rank_score'] or 0),x['rank_seconds'] if x['rank_seconds'] else float('inf'),x['joined_at']))
+        return items
+    groups={}
+    for item in items:
+        name=(item.get('team_name') or '').strip() or 'Équipe sans nom'
+        key=name.casefold()
+        groups.setdefault(key,{'rank_name':name,'members':[]})['members'].append(item)
+    rankings=[]
+    for group in groups.values():
+        members=group['members']; submitted=[m for m in members if m['submitted_at']]
+        group['member_count']=len(members); group['rank_score']=sum(float(m['score'] or 0) for m in submitted)/len(submitted) if submitted else None
+        group['rank_seconds']=sum(float(m['completion_seconds'] or 0) for m in submitted)/len(submitted) if submitted else None
+        group['submitted_count']=len(submitted); group['members']=members; rankings.append(group)
+    rankings.sort(key=lambda x:(x['rank_score'] is None,-(x['rank_score'] or 0),x['rank_seconds'] if x['rank_seconds'] else float('inf'),x['rank_name'].casefold()))
+    return rankings
+
+def refresh_competition_state(c, comp):
+    if comp and comp['status']=='open' and comp['started_at'] and seconds_left(comp['started_at'],comp['duration_minutes'])==0:
+        changed=c.execute("UPDATE competitions SET status='completed' WHERE id=? AND status='open' AND started_at<>''",(comp['id'],)).rowcount
+        if changed:
+            log_action('competition_finished','competition',comp['id'],'Chronomètre terminé')
+            rows=c.execute('SELECT user_id FROM competition_entries WHERE competition_id=?',(comp['id'],)).fetchall()
+            for row in rows:
+                try: create_notification(c,row['user_id'],'competition_finished','Compétition terminée',f"La compétition « {comp['title']} » est terminée. Consulte le classement dans son salon.",url_for('competitions'),f'competition-finished:{comp["id"]}:{row["user_id"]}')
+                except Exception: pass
+            c.commit()
+        return c.execute('SELECT * FROM competitions WHERE id=?',(comp['id'],)).fetchone()
+    return comp
+
+def competition_room_payload(c, comp):
+    left=seconds_left(comp['started_at'],comp['duration_minutes']) if comp['started_at'] and comp['status']=='open' else None
+    messages=c.execute('''SELECT m.id,m.message,m.created_at,u.display_name FROM competition_room_messages m
+      JOIN users u ON u.id=m.user_id WHERE m.competition_id=? ORDER BY m.id DESC LIMIT 60''',(comp['id'],)).fetchall()
+    entries=c.execute('SELECT e.*,u.display_name FROM competition_entries e JOIN users u ON u.id=e.user_id WHERE e.competition_id=? ORDER BY e.joined_at,e.id',(comp['id'],)).fetchall()
+    return {'id':comp['id'],'title':comp['title'],'status':comp['status'],'kind':comp['kind'],'scheduled_start_at':comp['scheduled_start_at'],'started_at':comp['started_at'],'duration_minutes':comp['duration_minutes'],'seconds_left':left,'participants':[{'id':e['user_id'],'name':e['display_name'],'team_name':e['team_name'],'submitted':bool(e['submitted_at']),'score':float(e['score'] or 0) if e['submitted_at'] else None,'completion_seconds':float(e['completion_seconds'] or 0) if e['submitted_at'] else None} for e in entries],'rankings':competition_rankings(c,comp['id'],comp['kind']),'messages':[dict(m) for m in reversed(messages)]}
+
 @app.route('/competitions',methods=['GET','POST'])
 @login_required
 def competitions():
@@ -3402,21 +3827,70 @@ def competitions():
         if g.user['role']=='admin' and not admin_has_permission('manage_competitions', g.user): abort(403)
         title=request.form.get('title','').strip()[:140]; desc=request.form.get('description','').strip()[:2000]; kind=request.form.get('kind','solo')
         if kind not in ('solo','team'): kind='solo'
-        try: xp=max(0,min(500,int(request.form.get('reward_xp','20')))); tokens=max(0,min(100,int(request.form.get('reward_tokens','5'))))
+        try:
+            xp=max(0,min(500,int(request.form.get('reward_xp','20')))); tokens=max(0,min(100,int(request.form.get('reward_tokens','5'))))
+            duration=max(2,min(240,int(request.form.get('duration_minutes','30')))); max_participants=max(2,min(500,int(request.form.get('max_participants','100')))); team_size=max(2,min(50,int(request.form.get('team_size','4'))))
         except ValueError: abort(400)
-        if len(title)<3 or len(desc)<10: flash('Titre et description doivent être renseignés.','danger')
+        scheduled=schedule_to_utc(request.form.get('scheduled_start_at',''))
+        rules=request.form.get('rules_text','').strip()[:2000]
+        if scheduled is None:
+            flash('Vérifie l’heure de début programmée.','danger')
+        elif len(title)<3 or len(desc)<10:
+            flash('Titre et description doivent être renseignés.','danger')
         else:
-            cur=c.execute('INSERT INTO competitions(title,description,kind,status,reward_xp,reward_tokens,created_by,created_at,ends_at) VALUES(?,?,?,\'closed\',?,?,?,?,?)',(title,desc,kind,xp,tokens,g.user['id'],now(),request.form.get('ends_at','')[:40])); log_action('competition_created','competition',cur.lastrowid,title); c.commit(); flash('Compétition créée en brouillon fermé. Ajoute les questions avant de l’ouvrir.','success'); return redirect(url_for('manage_competition',competition_id=cur.lastrowid))
-    raw_rows=c.execute('SELECT x.*,u.display_name AS creator_name,(SELECT COUNT(*) FROM competition_entries e WHERE e.competition_id=x.id) AS participants FROM competitions x JOIN users u ON u.id=x.created_by ORDER BY CASE x.status WHEN \'open\' THEN 0 ELSE 1 END,x.id DESC').fetchall()
+            cur=c.execute('''INSERT INTO competitions(title,description,kind,status,reward_xp,reward_tokens,created_by,created_at,ends_at,scheduled_start_at,duration_minutes,max_participants,team_size,scoring_rule,rules_text,room_code)
+              VALUES(?,?,?,'closed',?,?,?,?,?,?,?,?,?,'score_then_speed',?,?)''',(title,desc,kind,xp,tokens,g.user['id'],now(),'',scheduled or now(),duration,max_participants,team_size,rules,secrets.token_hex(3).upper()))
+            log_action('competition_created','competition',cur.lastrowid,f'{title}; duration={duration}; mode={kind}')
+            c.commit(); flash('Compétition créée. Configure ses questions, ouvre les inscriptions puis lance START à l’heure prévue.','success'); return redirect(url_for('manage_competition',competition_id=cur.lastrowid))
+    raw_rows=c.execute('''SELECT x.*,u.display_name AS creator_name,(SELECT COUNT(*) FROM competition_entries e WHERE e.competition_id=x.id) AS participants
+      FROM competitions x JOIN users u ON u.id=x.created_by ORDER BY CASE x.status WHEN 'open' THEN 0 ELSE 1 END,x.id DESC''').fetchall()
     rows=[]
     for raw in raw_rows:
-        item=dict(raw)
-        item['entries']=c.execute('SELECT e.*,u.display_name FROM competition_entries e JOIN users u ON u.id=e.user_id WHERE e.competition_id=? ORDER BY e.score DESC,e.joined_at',(item['id'],)).fetchall()
+        comp=refresh_competition_state(c,raw)
+        item=dict(comp)
+        item['participants']=c.execute('SELECT COUNT(*) FROM competition_entries WHERE competition_id=?',(item['id'],)).fetchone()[0]
+        item['entries']=c.execute('SELECT e.*,u.display_name FROM competition_entries e JOIN users u ON u.id=e.user_id WHERE e.competition_id=? ORDER BY e.score DESC,e.completion_seconds,e.joined_at',(item['id'],)).fetchall()
         item['questions']=c.execute('SELECT * FROM competition_questions WHERE competition_id=? ORDER BY position,id',(item['id'],)).fetchall()
         item['my_entry']=c.execute('SELECT * FROM competition_entries WHERE competition_id=? AND user_id=?',(item['id'],g.user['id'])).fetchone()
+        item['seconds_left']=seconds_left(item['started_at'],item['duration_minutes']) if item['started_at'] and item['status']=='open' else None
+        item['rankings']=competition_rankings(c,item['id'],item['kind'])
         rows.append(item)
     mine=c.execute('SELECT e.*,x.title AS competition_title FROM competition_entries e JOIN competitions x ON x.id=e.competition_id WHERE e.user_id=? ORDER BY e.id DESC',(g.user['id'],)).fetchall()
     return render_template('competitions.html',competitions=rows,mine=mine)
+
+@app.route('/competitions/<int:competition_id>/room')
+@login_required
+def competition_room(competition_id):
+    c=get_db(); comp=c.execute('SELECT * FROM competitions WHERE id=?',(competition_id,)).fetchone()
+    entry=c.execute('SELECT * FROM competition_entries WHERE competition_id=? AND user_id=?',(competition_id,g.user['id'])).fetchone()
+    # The private room belongs to registered participants only; organizer management stays on the manage page.
+    if not comp or not entry: abort(404)
+    comp=refresh_competition_state(c,comp)
+    questions=c.execute('SELECT * FROM competition_questions WHERE competition_id=? ORDER BY position,id',(competition_id,)).fetchall()
+    response=make_response(render_template('competition_room.html',competition=comp,entry=entry,questions=questions,payload=competition_room_payload(c,comp)))
+    response.headers['Cache-Control']='no-store, private, max-age=0'
+    return response
+
+@app.route('/competitions/<int:competition_id>/state')
+@login_required
+def competition_state(competition_id):
+    c=get_db(); comp=c.execute('SELECT * FROM competitions WHERE id=?',(competition_id,)).fetchone()
+    if not comp or not c.execute('SELECT 1 FROM competition_entries WHERE competition_id=? AND user_id=?',(competition_id,g.user['id'])).fetchone(): abort(404)
+    comp=refresh_competition_state(c,comp); payload=competition_room_payload(c,comp); c.commit()
+    response=jsonify(payload); response.headers['Cache-Control']='no-store, private, max-age=0'; return response
+
+@app.route('/competitions/<int:competition_id>/room/messages',methods=['POST'])
+@login_required
+def competition_room_message(competition_id):
+    c=get_db()
+    if not c.execute('SELECT 1 FROM competition_entries WHERE competition_id=? AND user_id=?',(competition_id,g.user['id'])).fetchone(): abort(404)
+    comp=c.execute('SELECT status,started_at FROM competitions WHERE id=?',(competition_id,)).fetchone()
+    if not comp: abort(404)
+    message=request.form.get('message','').strip()
+    if not message or len(message)>500: return jsonify({'ok':False,'error':'Message de 1 à 500 caractères requis.'}),400
+    cur=c.execute('INSERT INTO competition_room_messages(competition_id,user_id,message,created_at) VALUES(?,?,?,?)',(competition_id,g.user['id'],message,now()))
+    log_action('competition_room_message','competition',competition_id,f'message_id={cur.lastrowid}'); c.commit()
+    return jsonify({'ok':True,'id':cur.lastrowid})
 
 @app.route('/competitions/<int:competition_id>/manage', methods=['GET','POST'])
 @roles_required('owner','admin','teacher')
@@ -3429,11 +3903,36 @@ def manage_competition(competition_id):
         if action=='open':
             count=c.execute('SELECT COUNT(*) FROM competition_questions WHERE competition_id=?',(competition_id,)).fetchone()[0]
             if count<1: flash('Ajoute au moins une question avant d’ouvrir la compétition.','danger')
+            elif comp['started_at']: flash('Cette compétition a déjà commencé et ne peut pas être réouverte.','warning')
             else:
-                c.execute("UPDATE competitions SET status='open' WHERE id=?",(competition_id,)); log_action('competition_opened','competition',competition_id,comp['title']); c.commit(); flash('Compétition ouverte aux participants.','success'); return redirect(url_for('competitions'))
+                c.execute("UPDATE competitions SET status='open' WHERE id=?",(competition_id,)); log_action('competition_opened','competition',competition_id,comp['title']); c.commit(); flash('Inscriptions ouvertes. Le chronomètre attend le bouton START du responsable.','success'); return redirect(url_for('manage_competition',competition_id=competition_id))
+        elif action=='start':
+            latest=c.execute('SELECT * FROM competitions WHERE id=?',(competition_id,)).fetchone()
+            count=c.execute('SELECT COUNT(*) FROM competition_questions WHERE competition_id=?',(competition_id,)).fetchone()[0]
+            participants=c.execute('SELECT user_id FROM competition_entries WHERE competition_id=?',(competition_id,)).fetchall()
+            scheduled=utc_datetime(latest['scheduled_start_at'])
+            if latest['status']!='open': flash('Ouvre d’abord les inscriptions avant de lancer la compétition.','warning')
+            elif latest['started_at']: flash('La compétition a déjà été lancée.','info')
+            elif count<1: flash('Ajoute au moins une question avant de lancer START.','danger')
+            elif not participants: flash('Il faut au moins un participant inscrit.','warning')
+            elif scheduled and datetime.now(timezone.utc)<scheduled: flash('Le départ est programmé plus tard. Le bouton START sera disponible à l’heure prévue.','warning')
+            else:
+                started=now(); transition=c.execute("UPDATE competitions SET started_at=? WHERE id=? AND started_at='' AND status='open'",(started,competition_id))
+                if transition.rowcount==0:
+                    flash('Un autre clic a déjà lancé cette compétition.','info')
+                else:
+                    for participant in participants:
+                        try: create_notification(c,participant['user_id'],'competition_started','La compétition a commencé',f"Le responsable a lancé « {latest['title']} ». Tu disposes de {latest['duration_minutes']} minutes.",url_for('competition_room',competition_id=competition_id),f'competition-started:{competition_id}:{participant["user_id"]}')
+                        except Exception: pass
+                    log_action('competition_started','competition',competition_id,f'duration={latest["duration_minutes"]}; participants={len(participants)}'); c.commit(); flash('START confirmé : le chronomètre commun a démarré.','success')
+            return redirect(url_for('manage_competition',competition_id=competition_id))
         elif action=='close':
-            c.execute("UPDATE competitions SET status='closed' WHERE id=?",(competition_id,)); c.commit(); flash('Compétition fermée.','success'); return redirect(url_for('manage_competition',competition_id=competition_id))
+            if comp['started_at']: flash('Une compétition en cours ne peut pas être arrêtée depuis ce bouton. Laisse le chronomètre la terminer.','warning')
+            else: c.execute("UPDATE competitions SET status='closed' WHERE id=?",(competition_id,)); c.commit(); flash('Compétition fermée.','success')
+            return redirect(url_for('manage_competition',competition_id=competition_id))
         else:
+            if comp['started_at']:
+                flash('Les questions sont verrouillées dès le début de la compétition.','warning'); return redirect(url_for('manage_competition',competition_id=competition_id))
             prompt=request.form.get('prompt','').strip()[:3000]; requested_type=request.form.get('question_type','mcq'); qtype=requested_type; explanation=request.form.get('explanation','').strip()[:2000]
             try: points=max(.1,min(100,float(request.form.get('points','1'))))
             except ValueError: points=1
@@ -3457,7 +3956,8 @@ def manage_competition(competition_id):
                 log_action('competition_question_created','competition',competition_id,qtype); c.commit(); flash('Question ajoutée.','success')
         return redirect(url_for('manage_competition',competition_id=competition_id))
     questions=c.execute('SELECT * FROM competition_questions WHERE competition_id=? ORDER BY position,id',(competition_id,)).fetchall()
-    return render_template('competition_manage.html',competition=comp,questions=questions)
+    participants_count=c.execute('SELECT COUNT(*) FROM competition_entries WHERE competition_id=?',(competition_id,)).fetchone()[0]
+    return render_template('competition_manage.html',competition=comp,questions=questions,participants_count=participants_count)
 
 @app.route('/competitions/<int:competition_id>/questions/<int:question_id>/delete', methods=['POST'])
 @roles_required('owner','admin','teacher')
@@ -3465,25 +3965,59 @@ def delete_competition_question(competition_id,question_id):
     c=get_db(); comp=c.execute('SELECT * FROM competitions WHERE id=?',(competition_id,)).fetchone()
     if not comp: abort(404)
     if g.user['role'] not in ('owner','admin') and comp['created_by']!=g.user['id']: abort(403)
+    if comp['started_at']: flash('Les questions sont verrouillées depuis le début de la compétition.','warning'); return redirect(url_for('manage_competition',competition_id=competition_id))
     c.execute('DELETE FROM competition_questions WHERE id=? AND competition_id=?',(question_id,competition_id)); log_action('competition_question_deleted','competition',competition_id,f'question={question_id}'); c.commit()
     flash('Question supprimée.','success'); return redirect(url_for('manage_competition',competition_id=competition_id))
 
 @app.route('/competitions/<int:competition_id>/join',methods=['POST'])
 @login_required
 def competition_join(competition_id):
-    c=get_db(); comp=c.execute("SELECT * FROM competitions WHERE id=? AND status='open'",(competition_id,)).fetchone()
-    if not comp: abort(404)
-    team=request.form.get('team_name','').strip()[:80] if comp['kind']=='team' else ''
-    c.execute('INSERT OR IGNORE INTO competition_entries(competition_id,user_id,team_name,joined_at) VALUES(?,?,?,?)',(competition_id,g.user['id'],team,now()))
-    log_action('competition_joined','competition',competition_id,f'kind={comp["kind"]}'); c.commit(); flash('Participation enregistrée.','success'); return redirect(url_for('competitions'))
+    c=get_db()
+    # Serialise concurrent join attempts so that the global and team capacity limits
+    # cannot be exceeded by two requests arriving at the same time.
+    try:
+        c.execute('BEGIN IMMEDIATE')
+        comp=c.execute("SELECT * FROM competitions WHERE id=? AND status='open'",(competition_id,)).fetchone()
+        if not comp or comp['started_at']:
+            c.rollback(); abort(404)
+        if comp['created_by']==g.user['id']:
+            c.rollback(); flash('Le responsable organise cette compétition et ne peut pas s’inscrire comme concurrent.','warning'); return redirect(url_for('competitions'))
+        if c.execute('SELECT 1 FROM competition_entries WHERE competition_id=? AND user_id=?',(competition_id,g.user['id'])).fetchone():
+            c.rollback(); return redirect(url_for('competition_room',competition_id=competition_id))
+        count=c.execute('SELECT COUNT(*) FROM competition_entries WHERE competition_id=?',(competition_id,)).fetchone()[0]
+        if count>=int(comp['max_participants'] or 100):
+            c.rollback(); flash('La capacité maximale de cette compétition est atteinte.','warning'); return redirect(url_for('competitions'))
+        team=request.form.get('team_name','').strip()[:80] if comp['kind']=='team' else ''
+        if comp['kind']=='team' and not team:
+            c.rollback(); flash('Choisis un nom d’équipe pour participer.','warning'); return redirect(url_for('competitions'))
+        if comp['kind']=='team':
+            team_count=c.execute('SELECT COUNT(*) FROM competition_entries WHERE competition_id=? AND lower(team_name)=lower(?)',(competition_id,team)).fetchone()[0]
+            if team_count>=int(comp['team_size'] or 4):
+                c.rollback(); flash('Cette équipe est complète. Choisis un autre nom d’équipe.','warning'); return redirect(url_for('competitions'))
+        c.execute('INSERT INTO competition_entries(competition_id,user_id,team_name,joined_at) VALUES(?,?,?,?)',(competition_id,g.user['id'],team,now()))
+        log_action('competition_joined','competition',competition_id,f'kind={comp["kind"]}; team={team}')
+        try: create_notification(c,comp['created_by'],'competition_participant_joined','Nouvelle participation',f'{g.user["display_name"]} a rejoint « {comp["title"]} ».',url_for('manage_competition',competition_id=competition_id),f'competition-join:{competition_id}:{g.user["id"]}')
+        except Exception: pass
+        c.commit()
+    except Exception:
+        if c.in_transaction: c.rollback()
+        raise
+    flash('Inscription confirmée. Le salon est réservé aux participants.','success')
+    return redirect(url_for('competition_room',competition_id=competition_id))
 
 @app.route('/competitions/<int:competition_id>/submit',methods=['POST'])
 @login_required
 def competition_submit(competition_id):
-    c=get_db(); comp=c.execute("SELECT * FROM competitions WHERE id=? AND status='open'",(competition_id,)).fetchone(); entry=c.execute('SELECT * FROM competition_entries WHERE competition_id=? AND user_id=?',(competition_id,g.user['id'])).fetchone()
+    c=get_db(); comp=c.execute('SELECT * FROM competitions WHERE id=?',(competition_id,)).fetchone(); entry=c.execute('SELECT * FROM competition_entries WHERE competition_id=? AND user_id=?',(competition_id,g.user['id'])).fetchone()
     if not comp or not entry: abort(403)
     if entry['submitted_at']:
         flash('Ta participation a déjà été envoyée. Le résultat reste consultable.','info'); return redirect(url_for('competition_result',competition_id=competition_id))
+    comp=refresh_competition_state(c,comp)
+    if not comp['started_at']:
+        flash('Le responsable n’a pas encore lancé START. Le chronomètre n’a pas commencé.','warning'); return redirect(url_for('competition_room',competition_id=competition_id))
+    if comp['status']=='completed' or seconds_left(comp['started_at'],comp['duration_minutes'])==0:
+        refresh_competition_state(c,comp); c.commit(); flash('Le temps de la compétition est écoulé.','warning'); return redirect(url_for('competition_room',competition_id=competition_id))
+    completion=elapsed_seconds(comp['started_at'],now())
     questions=c.execute('SELECT * FROM competition_questions WHERE competition_id=? ORDER BY position,id',(competition_id,)).fetchall()
     if questions:
         responses={}; score=0.0; maximum=0.0; feedback=[]
@@ -3501,7 +4035,7 @@ def competition_submit(competition_id):
             feedback.append({'id':q['id'],'prompt':q['prompt'],'correct':correct,'expected':expected,'explanation':q['explanation'],'points':q['points'],'awarded':q['points'] if correct else 0})
         percent=round(score/maximum*100,2) if maximum else 0
         payload={'responses':responses,'feedback':feedback,'score':score,'maximum':maximum,'percent':percent}
-        c.execute('UPDATE competition_entries SET submission=?,score=?,submitted_at=? WHERE id=?',(json.dumps(payload,ensure_ascii=False),percent,now(),entry['id']))
+        c.execute('UPDATE competition_entries SET submission=?,score=?,submitted_at=?,completion_seconds=? WHERE id=?',(json.dumps(payload,ensure_ascii=False),percent,now(),completion,entry['id']))
         if percent>=50:
             award_xp(g.user['id'],comp['reward_xp'],'competition_completed','competition',competition_id)
             if comp['reward_tokens']:
@@ -3512,8 +4046,8 @@ def competition_submit(competition_id):
         flash(f'Quiz terminé : {score:g}/{maximum:g} points ({percent:g} %). Consulte le résumé de ta participation.','success')
     else:
         answer=request.form.get('submission','').strip()[:10000]
-        c.execute('UPDATE competition_entries SET submission=?,submitted_at=? WHERE id=?',(answer,now(),entry['id'])); flash('Ta contribution a été enregistrée.','success')
-    log_action('competition_submission_saved','competition',competition_id,'submission content omitted'); c.commit(); return redirect(url_for('competition_result',competition_id=competition_id))
+        c.execute('UPDATE competition_entries SET submission=?,submitted_at=?,completion_seconds=? WHERE id=?',(answer,now(),completion,entry['id'])); flash('Ta contribution a été enregistrée.','success')
+    log_action('competition_submission_saved','competition',competition_id,f'elapsed_seconds={completion:.1f}; submission content omitted'); c.commit(); return redirect(url_for('competition_result',competition_id=competition_id))
 
 @app.route('/competitions/<int:competition_id>/result')
 @login_required
@@ -4472,9 +5006,15 @@ def review_token_payment(request_id):
     if decision not in ('approve','reject'): abort(400)
     try:
         c.execute('BEGIN IMMEDIATE')
-        row=c.execute("SELECT * FROM token_payment_requests WHERE id=? AND status='pending_review'",(request_id,)).fetchone()
-        if not row: c.rollback(); flash('Demande indisponible ou déjà traitée.','warning'); return redirect(url_for('owner_commerce')+'#paiements')
+        # Laisser le propriétaire traiter les demandes incomplètes (sans preuve) :
+        # le refus doit être possible même si la demande est encore awaiting_proof.
+        row=c.execute("SELECT * FROM token_payment_requests WHERE id=? AND status IN ('awaiting_proof','pending_review')",(request_id,)).fetchone()
+        if not row:
+            c.rollback(); flash('Demande indisponible ou déjà traitée.','warning'); return redirect(url_for('owner_commerce')+'#paiements')
         if decision=='approve':
+            # Une demande sans preuve ne peut jamais être approuvée ni créditée.
+            if row['status'] != 'pending_review' or not row['proof_stored']:
+                c.rollback(); flash('Impossible d’approuver cette demande : le justificatif doit d’abord être transmis et examiné.','danger'); return redirect(url_for('owner_commerce')+'#paiements')
             if request.form.get('receipt_verified') != '1':
                 c.rollback(); flash('Coche la confirmation après avoir vérifié le crédit réel dans l’historique Orange Money.','danger'); return redirect(url_for('owner_commerce')+'#paiements')
             try: grant=max(1,min(1000000,int(request.form.get('granted_tokens',row['requested_tokens'])))); verified_fcfa=max(1,int(request.form.get('confirmed_amount_fcfa',row['amount_fcfa'])))
@@ -4486,13 +5026,21 @@ def review_token_payment(request_id):
             c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(row['user_id'],grant,'orange_money_payment','token_payment',request_id,now()))
             record_platform_event(c,f'token-recharge:{request_id}','token_recharge_received','token_payment',request_id,row['user_id'],0,verified_fcfa,f'Transfert Orange Money vérifié manuellement ; attribution de {grant} jetons.')
             status='approved'; note=(note+' · ' if note else '')+f'Transfert confirmé : {verified_fcfa} FCFA ; crédit : {grant} jetons.'; body=f'{grant} jeton(s) ont été crédités après contrôle du transfert de {verified_fcfa} FCFA.'
-        else: grant=0; verified_fcfa=0; status='rejected'; title='Paiement de jetons refusé'; body=note or 'Le justificatif n’a pas pu être confirmé. Contacte le propriétaire si tu as effectué le transfert.'
+        else:
+            grant=0; verified_fcfa=0; status='rejected'
+            if not note:
+                note=('Demande refusée : aucun justificatif de paiement n’a été fourni.' if not row['proof_stored'] else 'Demande refusée après examen par le propriétaire.')
+            body=note
         external_verified=1 if decision=='approve' and request.form.get('receipt_verified')=='1' else 0
         c.execute('UPDATE token_payment_requests SET status=?,granted_tokens=?,confirmed_amount_fcfa=?,external_payment_verified=?,external_payment_verified_at=?,external_payment_verified_by=?,review_note=?,reviewed_by=?,reviewed_at=? WHERE id=?',(status,grant,verified_fcfa,external_verified,now() if external_verified else '',g.user['id'] if external_verified else None,note,g.user['id'],now(),request_id))
-        title='Paiement de jetons validé' if decision=='approve' else 'Paiement de jetons refusé'
+        title='Bot Campus : paiement de jetons validé' if decision=='approve' else 'Bot Campus : paiement de jetons refusé'
         create_notification(c,row['user_id'],'token_payment_decision',title,body,url_for('wallet'),f'token-payment-result:{request_id}')
         log_action('token_payment_reviewed','token_payment',request_id,f'{status}; note={note}')
-        c.commit(); flash('Décision enregistrée. Les jetons sont attribués seulement après approbation manuelle.','success')
+        c.commit()
+        if decision=='approve':
+            flash('Paiement validé. Les jetons ont été crédités après vérification manuelle.','success')
+        else:
+            flash('Demande de paiement refusée. Le demandeur a été notifié et aucun jeton n’a été crédité.','warning')
     except sqlite3.Error:
         c.rollback(); flash('Erreur de traitement du paiement.','danger')
     return redirect(url_for('owner_commerce')+'#paiements')

@@ -1,10 +1,38 @@
-# Journal des versions — Campus Numérique
+## Journal des versions — Campus Numérique
+
+## 1.5.1 — Sécurité, duels live, paiements et connecteur PostgreSQL (2026-10-21)
+
+### Base de données PostgreSQL via `DATABASE_URL`
+- L’application utilise PostgreSQL via `psycopg` 3 lorsque `DATABASE_URL` existe ; SQLite reste disponible pour le développement local sans cette variable.
+- Ajout de la couche de compatibilité `database.py` pour les schémas, requêtes et identifiants auto-générés existants.
+- Ajout de `psycopg[binary]` à `requirements.txt`. Aucune nouvelle variable Render n’est nécessaire si `DATABASE_URL` est déjà configurée.
+- Ajout d’un contrôle `/health` qui indique le moteur de base actif.
+- Les données du vieux fichier SQLite ne sont pas automatiquement migrées. Recréer le propriétaire et les comptes de test sur la base PostgreSQL neuve.
+- Les fichiers dans `/tmp` restent éphémères même lorsque les tables PostgreSQL sont persistantes.
+- Tests hors ligne de l’adaptateur : 10 réussis ; compilation Python et analyse de 85 gabarits Jinja réussies. Test PostgreSQL réel et tests Flask complets à effectuer après déploiement, car le serveur et les dépendances ne sont pas accessibles depuis l’environnement de préparation.
+
+### Paiements, compétitions et sessions conservés
+- Cette archive garde les correctifs précédents : Service Worker sans redirection, sessions de 30 minutes et une session active par compte, refus des demandes de paiement sans preuve, salons privés de duels/compétitions et classement par note puis vitesse.
+
+---
 
 
 ## 1.5.1 — Sessions renforcées, notifications bot et priorités en direct (2026-10-21)
+
+### Correctif d’authentification — en cours de test (2026-10-21)
+- Durée d’inactivité réglée à 30 minutes, avec compte à rebours navigateur et vérification autoritaire côté serveur.
+- Nouvelle colonne `login_sessions.last_activity_at` ajoutée avec migration automatique des bases SQLite déjà existantes.
+- Une seconde connexion avec un identifiant déjà actif sur un autre appareil/navigateur est refusée sans remplacer ni déconnecter la première session. Après déconnexion sur le premier appareil, ou après 30 minutes d’inactivité, une nouvelle connexion est possible.
+- Une nouvelle session ne peut pas remplacer une session active par une simple connexion concurrente ; la vérification est atomique via `BEGIN IMMEDIATE` SQLite.
+- Si l’identifiant est déjà utilisé lors de l’inscription, le message demande de choisir un autre identifiant, sans inciter à se connecter. Les identifiants distincts peuvent toujours s’inscrire depuis le même appareil, et la page de suivi reste accessible avec l’identifiant de la demande.
+- Tests automatiques actualisés pour la session unique, l’expiration à 30 minutes et les identifiants d’inscription. Les tests Flask d’intégration restent à exécuter dans un environnement disposant de Flask ; le réseau de préparation ne permet pas d’installer cette dépendance.
+
+### Correctif de test — Service Worker (2026-10-21)
+- Exclusion de `/sw.js` du contrôle du marqueur d’onglet : le navigateur télécharge ce script séparément et ne transmet pas le jeton propre à l’onglet.
+- Ajout d’un test de non-redirection vers la connexion lorsque le navigateur possède déjà une session authentifiée.
 - Renforcement du contrôle d’accès par onglet : seuls les clics ordinaires dans l’onglet courant transmettent son marqueur. Les clics modifiés, téléchargements, formulaires externes et liens ouverts dans un nouvel onglet ne récupèrent plus ce marqueur.
 - Les redirections internes après un formulaire conservent le marqueur de l’onglet, afin que les actions classiques continuent de fonctionner dans leur onglet après la réponse du serveur.
-- Conservation de la session de connexion unique par compte : une nouvelle connexion remplace l’ancienne session active, qui est refusée à la prochaine requête protégée. Les pages authentifiées restent désactivées du cache navigateur.
+- Correctif d’authentification : une connexion depuis un autre appareil/navigateur est refusée lorsque le compte possède une session active ; la première session reste intacte. La session serveur expire après 30 minutes d’inactivité et l’activité réelle est horodatée côté serveur. Les pages authentifiées restent désactivées du cache navigateur.
 - Détection complémentaire des marqueurs de session clonés entre onglets lorsque `BroadcastChannel` est disponible. Cette mesure renforce le contrôle d’onglet sans prétendre remplacer la session unique imposée côté serveur.
 - La file prioritaire du propriétaire expose les demandes d’accès aux cours, et le centre de surveillance en direct affiche leur nombre. La console et la surveillance suspendent leurs interrogations périodiques lorsque l’onglet est en arrière-plan, puis actualisent au retour.
 - Le Bot Campus notifie l’étudiant et le propriétaire lors d’une demande d’accès ; le résultat de la décision est notifié à l’étudiant sous une signature cohérente de bot.
@@ -187,3 +215,16 @@
 - Toutes les notifications applicatives courantes passent désormais par un point d’entrée commun qui tente également la livraison Web Push si les clés sont configurées.
 - Le fichier Render est aligné sur le plan gratuit, le site public et le stockage temporaire accessible ; aucune fausse promesse de persistance locale n’est faite.
 - Suppression du code PIN propriétaire par défaut « 0209 » : la clé doit être configurée explicitement dans l’environnement.
+
+## 1.5.1 — Compétitions et duels Arena Live (version de test)
+- Refonte de l’organisation des duels : Versus 1 contre 1 ou affrontement par équipes, durée configurable, horaire programmé, noms d’équipe et capacité maximale.
+- Création d’un salon privé par duel ; seuls les participants enregistrés peuvent ouvrir le salon, lire l’état en direct ou envoyer des messages.
+- Le responsable créateur dispose d’un bouton START réservé à son compte. Le démarrage est refusé avant l’heure programmée et les tentatives des joueurs reçoivent la même heure de départ officielle.
+- Chronomètre serveur commun avec durée du match, classement actualisé toutes les deux secondes environ et finalisation automatique à l’expiration.
+- Le classement priorise le meilleur score ; la rapidité départage les scores égaux. En équipe, la note moyenne des joueurs ayant terminé est utilisée, puis leur temps moyen.
+- Refonte des compétitions individuelles et par équipes : horaires et durées, capacité générale, taille d’équipe, règles et récompenses configurables, console responsable avec ouverture des inscriptions et bouton START.
+- Salon de compétition privé réservé aux inscrits, fil de discussion, participants et classement actualisés périodiquement.
+- Les limites de participants et de joueurs par équipe sont contrôlées côté serveur. Les inscriptions concurrentes utilisent une transaction SQLite immédiate afin d’éviter de dépasser la capacité.
+- Migrations SQLite additives et idempotentes ; corrections précédentes de Service Worker et sessions conservées.
+- Vérifications : compilation Python, analyse de 85 gabarits Jinja, syntaxe de 5 blocs JavaScript, initialisation SQLite répétée, test de création des objets compétition/duel et test de départage d’un duel à scores égaux.
+- Limite connue : les tests complets d’intégration Flask n’ont pas été exécutés dans l’environnement de préparation ; cette archive reste destinée aux tests du site en ligne.

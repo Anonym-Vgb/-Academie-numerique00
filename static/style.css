@@ -491,3 +491,6 @@ h1,h2,h3,strong{font-family:Inter,"Segoe UI",system-ui,sans-serif;letter-spacing
 @media(max-width:600px){.session-timing-strip{align-items:flex-start;flex-direction:column}.session-pedagogy{padding:.75rem}}
 
 .session-missing-requirements{padding-left:1.25rem;margin:.65rem 0;color:var(--danger,#b42318);line-height:1.55}.session-missing-requirements li{margin:.25rem 0}
+
+/* Owner payment review: keep the refusal action obvious even without a proof file. */
+.payment-reject-form{display:grid;gap:.55rem;min-width:220px}.payment-reject-form label{margin:.25rem 0}.payment-reject-form input{margin-top:.35rem}

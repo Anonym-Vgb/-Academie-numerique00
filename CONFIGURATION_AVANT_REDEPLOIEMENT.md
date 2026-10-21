@@ -1,47 +1,41 @@
-# Campus Numérique 1.4.0 — configuration avant le redéploiement
+# Campus Numérique 1.5.1 — configuration avant déploiement PostgreSQL
 
-**Le déploiement est volontairement en pause.** Ce guide sert à vérifier les paramètres avant d’envoyer la version au dépôt GitHub puis à Render.
+Cette version utilise automatiquement PostgreSQL lorsque `DATABASE_URL` existe dans l’environnement. La variable est déjà configurée dans ton service Render : **ne la supprime pas et ne la remplace pas**. SQLite reste le mode de secours pour les installations locales sans `DATABASE_URL`.
 
-## Variables Render
+## Variables Render à conserver
 
-Conserver les chemins temporaires de l’offre gratuite :
+Ne recrée pas le service Render et ne modifie pas tes secrets existants. Vérifie simplement que `DATABASE_URL` est toujours présente dans **Render → campus-numerique → Environment**. Ne copie jamais sa valeur dans une capture, GitHub ou un message.
 
-- `VAGABOND_DATA_DIR=/tmp/vagabond_city/data`
-- `VAGABOND_DB=/tmp/vagabond_city/data/vagabond_city.sqlite3`
-- `VAGABOND_UPLOADS_DIR=/tmp/vagabond_city/uploads`
-- `VAGABOND_PRIVATE_ACCESS=0`
-- `VAGABOND_HTTPS=1`
-- `VAGABOND_OWNER_REGISTRATION_PIN` : code privé pour créer l’unique compte propriétaire, stocké uniquement dans Render Environment.
-- `VAGABOND_SECRET_KEY` : conserver la valeur actuelle ; ne jamais la publier.
-- `VAPID_PRIVATE_KEY` et `VAPID_PUBLIC_KEY` : garder les clés actuelles si Web Push est activé, sans publier la clé privée.
+Les autres variables existantes restent en place, notamment :
 
-Ne mets jamais de PIN ni de clé secrète dans GitHub, les guides ou les captures d’écran publiques.
+- `VAGABOND_SECRET_KEY` : clé secrète de session.
+- `VAGABOND_OWNER_REGISTRATION_PIN` : code confidentiel de création du propriétaire.
+- `VAGABOND_DATA_DIR=/tmp/vagabond_city/data` et `VAGABOND_UPLOADS_DIR=/tmp/vagabond_city/uploads`.
+- Les variables `VAGABOND_VAPID_*` pour les notifications hors application.
+- `VAGABOND_DB=/tmp/vagabond_city/data/vagabond_city.sqlite3` reste le chemin de secours lorsque `DATABASE_URL` n’est pas défini.
 
-## Première création du propriétaire
+La commande de démarrage reste :
 
-Si aucun propriétaire n’existe, ouvre Inscription, coche l’option de création du compte propriétaire, saisis le code privé configuré dans Render et termine la création. Une fois le propriétaire créé, cette option doit disparaître. Garde le code confidentiel et renouvelle-le après la mise en place si nécessaire.
+```bash
+gunicorn app:app --bind 0.0.0.0:$PORT --workers 2 --timeout 120
+```
 
-## Mode gratuit et mode commercial
+## Première connexion à la base PostgreSQL
 
-Le paramètre `commercial_mode` reste à `0` par défaut. Le propriétaire active le mode commercial depuis **Gestion commerciale** seulement après avoir contrôlé les paramètres. Valeurs par défaut prévues : 1 jeton = 100 FCFA, numéro Orange Money `54513398`, frais d’échange élève 0 %, frais tuteur 5 %, publication permanente tarifée en jetons. Tous ces paramètres modifiables sont accessibles au propriétaire.
+La base PostgreSQL est prévue pour commencer avec un schéma neuf. Important : la base PostgreSQL gratuite de Render expire 30 jours après sa création ; après une période de grâce de 14 jours sans mise à niveau, Render la supprime avec ses données. Le plan gratuit ne fournit pas de sauvegardes gérées. Prévois la mise à niveau ou l’export de la base avant l’échéance. Les comptes de test et les données qui étaient dans l’ancien fichier SQLite **ne sont pas copiés** dans PostgreSQL. Après le déploiement réussi, crée de nouveau le compte propriétaire depuis la page d’inscription avec le PIN déjà configuré. Puis teste la connexion propriétaire, un compte étudiant, une demande de cours, les paiements et les duels.
 
-Les paiements Orange Money sont contrôlés manuellement dans cette version : le reçu photo est une pièce justificative, pas une preuve bancaire automatisée. Ne crédite les jetons qu’après vérification effective de la réception sur le compte Orange Money. Une validation automatique nécessite l’accès à une API marchande officielle et sa configuration confidentielle.
+Au démarrage, les logs de Render doivent contenir :
 
-## Médias et cours
+`Base de données active : PostgreSQL via DATABASE_URL`
 
-- Les images et vidéos dans les chats et salons de séance sont visibles aux participants sans attente de certification, puis restent disponibles à l’examen du propriétaire.
-- Le propriétaire peut certifier un média en enregistrant un motif/label précis, ou le refuser avec un motif. Une certification visible signifie « contrôlé par le propriétaire », sans garantir à elle seule la qualité pédagogique absolue.
-- Un cours permanent doit avoir une vidéo de présentation et des informations de prix pour soumission ; l’élève voit l’aperçu du contenu et le prix avant de payer. La publication payante exige la certification prévue par le circuit de modération.
-- Chaque séance tutorée possède un journal pédagogique, un fil d’échange et un export CSV accessibles aux participants et au propriétaire selon les permissions prévues.
+Le contrôle de santé `https://campus-numerique.onrender.com/health` doit répondre avec un JSON contenant `"status":"ok"` et `"database":"postgresql"`. Si `database` indique `sqlite`, ne poursuis pas : la variable n’est pas vue par le service ou ce n’est pas le nouveau code. Si le service n’est pas `Live` ou si `/health` renvoie une erreur, copie le message des logs en masquant toutes les URL, mots de passe et valeurs secrètes.
 
-## Documents tuteurs, réclamations et jugement
+## Limite du stockage des fichiers
 
-Les documents de diplôme et de CNIB sont privés et réservés au propriétaire. Traite-les comme des documents d’identité sensibles : limite les téléchargements, évite de les partager et n’utilise pas ces pièces à d’autres fins que la vérification du dossier. Le propriétaire traite les réclamations et les dossiers de jugement ; cinq signalements issus d’au moins trois personnes peuvent déclencher une convocation, mais pas une sanction automatique.
+La base PostgreSQL conserve les données relationnelles, mais les dossiers `VAGABOND_DATA_DIR` et `VAGABOND_UPLOADS_DIR` utilisent toujours `/tmp`, qui est éphémère sur cette configuration Render. Cela signifie que les lignes liées aux preuves de paiement, pièces d’identité, médias ou documents peuvent rester dans PostgreSQL alors que les fichiers eux-mêmes sont perdus après un redémarrage ou redéploiement. Avant de traiter de vrais paiements et documents, il faudra prévoir un stockage durable dédié.
 
-## Limite de l’offre gratuite
+## Vérifications avant usage
 
-`/tmp` est éphémère : la base SQLite, les comptes, les messages et les fichiers peuvent être perdus au redémarrage ou au redéploiement Render. **Avant de confier les transactions et pièces d’identité à de vrais utilisateurs, mets en place une base de données et un stockage de fichiers durables, ainsi que des sauvegardes privées.**
+Les tests hors ligne du convertisseur SQL et le contrôle de syntaxe Python sont inclus dans cette version. Ils ne remplacent pas un test sur un vrai serveur PostgreSQL. Après le déploiement, contrôle `/health`, puis fais des essais avec des comptes de test : inscription du propriétaire, connexion, demande d’accès à un cours, paiement sans preuve (refus), paiement avec preuve (ne valider qu’après contrôle réel), création d’un duel, démarrage et accès au salon.
 
-## Vérification et tests
-
-Le contrôle de compilation Python, l’analyse des gabarits Jinja, le contrôle des noms de routes, le service worker et l’exécution du schéma SQL sont décrits dans le rapport de version. Les tests d’intégration Flask doivent encore être lancés dans un environnement avec les dépendances installées avant la production.
+Ne publie jamais `DATABASE_URL`, une clé privée VAPID, le PIN propriétaire, une base réelle ou un fichier `.env` sur GitHub.

@@ -26,6 +26,51 @@ class CampusSmokeTests(unittest.TestCase):
         data={'_csrf':token,'username':username,'display_name':display,'password':password,'requested_role':requested}
         if owner: data.update({'claim_owner':'1','owner_pin':'test-owner-registration-key-2026-secure'})
         return self.client.post('/register', data=data, follow_redirects=True)
+
+    def _create_pending_token_payment(self, status='awaiting_proof', proof_stored=''):
+        with campus.app.app_context():
+            c=campus.get_db()
+            owner=c.execute("SELECT id FROM users WHERE username='owner_test'").fetchone()
+            self.assertIsNotNone(owner)
+            cur=c.execute("""INSERT INTO token_payment_requests(user_id,requested_tokens,amount_fcfa,method,status,payment_reference,proof_stored,proof_original,created_at) VALUES(?,?,?,?,?,?,?,?,?)""",
+                (owner['id'],10,1000,'guided',status,'','' if not proof_stored else proof_stored,'',campus.now()))
+            c.commit()
+            return cur.lastrowid, owner['id']
+
+    def test_owner_can_reject_token_payment_without_proof(self):
+        self.register('owner_test','Propriétaire Test',owner=True)
+        payment_id, owner_id=self._create_pending_token_payment(status='awaiting_proof')
+        page=self.client.get('/owner/commerce').get_data(as_text=True)
+        self.assertIn('Refuser cette demande',page)
+        self.assertIn('Aucune preuve reçue',page)
+        token=self.csrf(path='/owner/commerce')
+        response=self.client.post(f'/owner/commerce/payments/{payment_id}',data={'_csrf':token,'decision':'reject'},follow_redirects=True)
+        self.assertEqual(response.status_code,200)
+        with campus.app.app_context():
+            c=campus.get_db()
+            row=c.execute('SELECT status,review_note,granted_tokens FROM token_payment_requests WHERE id=?',(payment_id,)).fetchone()
+            self.assertEqual(row['status'],'rejected')
+            self.assertIn('aucun justificatif',row['review_note'].lower())
+            self.assertEqual(row['granted_tokens'],0)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM token_ledger WHERE reference_type='token_payment' AND reference_id=?",(payment_id,)).fetchone()[0],0)
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM notifications WHERE user_id=? AND event_key=?',(owner_id,f'token-payment-result:{payment_id}')).fetchone()[0],1)
+
+    def test_token_payment_without_proof_cannot_be_approved(self):
+        self.register('owner_test','Propriétaire Test',owner=True)
+        payment_id, owner_id=self._create_pending_token_payment(status='awaiting_proof')
+        with campus.app.app_context():
+            before=campus.get_db().execute('SELECT token_balance FROM users WHERE id=?',(owner_id,)).fetchone()['token_balance']
+        token=self.csrf(path='/owner/commerce')
+        response=self.client.post(f'/owner/commerce/payments/{payment_id}',data={'_csrf':token,'decision':'approve','granted_tokens':'10','confirmed_amount_fcfa':'1000','receipt_verified':'1'},follow_redirects=True)
+        self.assertIn('Impossible d’approuver cette demande',response.get_data(as_text=True))
+        with campus.app.app_context():
+            c=campus.get_db()
+            row=c.execute('SELECT status,granted_tokens FROM token_payment_requests WHERE id=?',(payment_id,)).fetchone()
+            self.assertEqual(row['status'],'awaiting_proof')
+            self.assertEqual(row['granted_tokens'],0)
+            self.assertEqual(c.execute('SELECT token_balance FROM users WHERE id=?',(owner_id,)).fetchone()['token_balance'],before)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM token_ledger WHERE reference_type='token_payment' AND reference_id=?",(payment_id,)).fetchone()[0],0)
+
     def test_explicit_owner_claim_and_starter_content(self):
         response=self.register('owner_test','Propriétaire Test',owner=True)
         self.assertEqual(response.status_code,200)
@@ -131,26 +176,74 @@ class CampusSmokeTests(unittest.TestCase):
         self.client.post('/login',data={'_csrf':token,'username':'student_test','password':'motdepasse-solide-123'},follow_redirects=True)
         self.assertEqual(self.client.get('/owner/jugement').status_code,403)
 
-    def test_second_login_replaces_first_session(self):
+    def test_second_device_login_is_refused_and_first_session_is_preserved(self):
         self.register('owner_test','Propriétaire Test',owner=True)
         second=campus.app.test_client()
         token=self.csrf(client=second,path='/login')
         response=second.post('/login',data={'_csrf':token,'username':'owner_test','password':'motdepasse-solide-123'},follow_redirects=False)
-        self.assertEqual(response.status_code,302)
-        old=self.client.get('/admin',follow_redirects=False)
-        self.assertEqual(old.status_code,302)
-        self.assertIn('/login',old.headers.get('Location',''))
-        self.assertIn('Cette session a été fermée',self.client.get('/login',follow_redirects=True).get_data(as_text=True))
+        self.assertEqual(response.status_code,409)
+        self.assertIn('déjà actif sur un autre appareil ou navigateur',response.get_data(as_text=True))
+        # The original client remains authenticated and the second has no session.
+        self.assertEqual(self.client.get('/admin',follow_redirects=False).status_code,200)
+        second_response=second.get('/admin',follow_redirects=False)
+        self.assertEqual(second_response.status_code,302)
+        self.assertIn('/login',second_response.headers.get('Location',''))
+        with campus.app.app_context():
+            self.assertEqual(campus.get_db().execute('SELECT COUNT(*) FROM login_sessions').fetchone()[0],1)
 
-    def test_session_expires_after_five_minutes_without_activity(self):
+    def test_old_device_cookie_cannot_delete_new_active_session(self):
         self.register('owner_test','Propriétaire Test',owner=True)
         with self.client.session_transaction() as sess:
-            sess['auth_last_activity_at']=campus.time.time()-301
+            old_sid=sess['auth_session_id']
+        stale=campus.time.time()-1801
+        with campus.app.app_context():
+            campus.get_db().execute('UPDATE login_sessions SET last_activity_at=?',(stale,))
+            campus.get_db().commit()
+        second=campus.app.test_client()
+        token=self.csrf(client=second,path='/login')
+        response=second.post('/login',data={'_csrf':token,'username':'owner_test','password':'motdepasse-solide-123'},follow_redirects=False)
+        self.assertEqual(response.status_code,302)
+        with second.session_transaction() as sess:
+            new_sid=sess['auth_session_id']
+        self.assertNotEqual(old_sid,new_sid)
+        # The first device's stale cookie must not erase the session that just moved on.
+        old_response=self.client.get('/admin',follow_redirects=False)
+        self.assertEqual(old_response.status_code,302)
+        with campus.app.app_context():
+            row=campus.get_db().execute('SELECT session_id FROM login_sessions WHERE user_id=(SELECT id FROM users WHERE username=?)',('owner_test',)).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row['session_id'],new_sid)
+
+    def test_session_expires_after_thirty_minutes_without_activity(self):
+        self.register('owner_test','Propriétaire Test',owner=True)
+        stale=campus.time.time()-1801
+        with self.client.session_transaction() as sess:
+            sess['auth_last_activity_at']=stale
+        with campus.app.app_context():
+            campus.get_db().execute('UPDATE login_sessions SET last_activity_at=?',(stale,))
+            campus.get_db().commit()
         response=self.client.get('/admin',follow_redirects=False)
         self.assertEqual(response.status_code,302)
         self.assertIn('/login',response.headers.get('Location',''))
+        self.assertIn('30 minutes d’inactivité',self.client.get('/login',follow_redirects=True).get_data(as_text=True))
         with campus.app.app_context():
             self.assertEqual(campus.get_db().execute('SELECT COUNT(*) FROM login_sessions').fetchone()[0],0)
+
+    def test_duplicate_identifier_requests_a_new_identifier_not_login(self):
+        self.register('unique_student','Étudiant Un')
+        response=self.register('unique_student','Étudiant Deux')
+        content=response.get_data(as_text=True)
+        self.assertIn('cet identifiant est déjà utilisé',content)
+        self.assertIn('Choisis un autre identifiant',content)
+        self.assertNotIn('Connecte-toi avec cet identifiant',content)
+        with campus.app.app_context():
+            self.assertEqual(campus.get_db().execute("SELECT COUNT(*) FROM users WHERE username='unique_student'").fetchone()[0],1)
+
+    def test_different_identifier_can_register_on_same_device(self):
+        self.register('student_one','Étudiant Un')
+        self.register('student_two','Étudiant Deux')
+        with campus.app.app_context():
+            self.assertEqual(campus.get_db().execute("SELECT COUNT(*) FROM users WHERE username IN ('student_one','student_two')").fetchone()[0],2)
 
     def test_teacher_can_request_tokens_and_owner_decides_grant(self):
         self.register('owner_test','Propriétaire Test',owner=True)
@@ -191,6 +284,21 @@ class CampusSmokeTests(unittest.TestCase):
         self.assertEqual(response.status_code,200)
         self.assertIn('self.addEventListener',response.get_data(as_text=True))
         self.assertEqual(response.headers.get('Service-Worker-Allowed'),'/')
+
+    def test_service_worker_does_not_redirect_authenticated_tab_to_login(self):
+        self.register('sw_owner_test','Propriétaire SW',owner=True)
+        # Simulate production: a registered service worker request does not include
+        # the per-tab marker, even when the same browser has an authenticated cookie.
+        original_testing=campus.app.testing
+        campus.app.testing=False
+        try:
+            response=self.client.get('/sw.js', follow_redirects=False)
+            self.assertEqual(response.status_code,200)
+            self.assertNotIn('Location',response.headers)
+            self.assertEqual(response.headers.get('Service-Worker-Allowed'),'/')
+            self.assertIn('self.addEventListener',response.get_data(as_text=True))
+        finally:
+            campus.app.testing=original_testing
 
     def test_push_subscription_can_be_saved_and_removed(self):
         self.register('owner_test','Propriétaire Test',owner=True)

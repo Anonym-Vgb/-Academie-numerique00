@@ -1,4 +1,4 @@
-# Notifications hors application — Vagabond City 1.0.1
+# Notifications hors application — Campus Numérique 1.5.1
 
 Les notifications internes continuent de fonctionner sans aucune configuration supplémentaire. Les notifications reçues quand le site n’est pas ouvert utilisent le standard Web Push et nécessitent HTTPS, un navigateur compatible, l’autorisation de l’utilisateur et des clés VAPID configurées par le propriétaire.
 
@@ -15,7 +15,7 @@ Le script affiche deux lignes de configuration. Il ne crée aucun fichier de cl�
 
 ## 2. Configurer Render
 
-Dans **Render → service Vagabond City → Environment**, crée ou renseigne ces variables avec les valeurs imprimées par le script :
+Dans **Render → service Campus Numérique → Environment**, crée ou renseigne ces variables avec les valeurs imprimées par le script :
 
 - `VAGABOND_VAPID_PUBLIC_KEY` : valeur publique imprimée.
 - `VAGABOND_VAPID_PRIVATE_KEY_B64` : valeur privée encodée en base64 imprimée (confidentielle).
@@ -30,4 +30,4 @@ Connecte-toi au site avec HTTPS, ouvre **Notifications**, sélectionne **Activer
 
 ## Limite importante — Render gratuit
 
-Le plan gratuit utilise un système de fichiers éphémère : les fichiers locaux, la base SQLite, les fichiers téléversés et les abonnements Web Push locaux peuvent être perdus au redémarrage, à la mise en veille ou au redéploiement. Les notifications hors application ne résolvent pas ce problème de stockage. Pour un vrai lancement public avec des données persistantes, connecte une base de données externe durable et un stockage fichiers persistant avant de traiter ce déploiement comme une production définitive.
+Dans cette version, si `DATABASE_URL` est configurée, les données relationnelles sont stockées dans PostgreSQL ; sinon, le développement local utilise SQLite. Les fichiers téléversés et les pièces justificatives stockés dans `/tmp` restent éphémères sur Render gratuit, et les abonnements Web Push enregistrés en base suivent la persistance de la base choisie. Les notifications hors application ne rendent pas les fichiers durables : prévois un stockage de fichiers persistant avant d’utiliser des justificatifs de paiement ou documents privés en production.
