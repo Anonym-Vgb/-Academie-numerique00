@@ -666,6 +666,68 @@ class CampusSmokeTests(unittest.TestCase):
             c.commit()
             self.assertEqual(campus.session_pedagogy_check(c,session_id),[])
 
+    def test_owner_can_reach_bot_settings_and_review_pending_general_chat_media(self):
+        self.register('owner_test','Propriétaire Test',owner=True)
+        with campus.app.app_context():
+            c=campus.get_db()
+            owner=c.execute("SELECT id FROM users WHERE username='owner_test'").fetchone()
+            message_id=c.execute(
+                "INSERT INTO community_messages(user_id,message,created_at) VALUES(?,?,?)",
+                (owner['id'],'Pièce jointe à examiner',campus.now())
+            ).lastrowid
+            asset_id=c.execute("""INSERT INTO shared_media_assets(
+                uploader_id,context_type,context_id,original_name,stored_name,mime_type,size_bytes,created_at
+            ) VALUES(?,?,?,?,?,?,?,?)""",(
+                owner['id'],'community_message',message_id,'test-pending.png','missing-test-pending.png','image/png',8,campus.now()
+            )).lastrowid
+            c.execute('UPDATE community_messages SET attachment_asset_id=? WHERE id=?',(asset_id,message_id))
+            c.commit()
+
+        community=self.client.get('/community')
+        self.assertEqual(community.status_code,200)
+        community_html=community.get_data(as_text=True)
+        self.assertIn('Certifier les médias',community_html)
+        self.assertIn('Examiner / certifier ce média',community_html)
+        self.assertIn(f'#media-{asset_id}',community_html)
+
+        review=self.client.get('/owner/media-review')
+        self.assertEqual(review.status_code,200)
+        self.assertIn('Certifier ce média',review.get_data(as_text=True))
+
+        settings=self.client.get('/owner/bot-settings')
+        self.assertEqual(settings.status_code,200)
+        settings_html=settings.get_data(as_text=True)
+        self.assertIn('Paramètres de Bot Campus',settings_html)
+        self.assertIn('Validation technique automatique des médias du chat général',settings_html)
+        self.assertIn('ne réalise pas d’analyse visuelle par IA',settings_html)
+
+        queue=self.client.get('/api/admin/action-queue')
+        self.assertEqual(queue.status_code,200)
+        media_action=next(item for item in queue.get_json()['actions'] if item['key']=='media_review')
+        self.assertEqual(media_action['count'],1)
+        self.assertEqual(media_action['url'],'/owner/media-review')
+
+    def test_bot_settings_auto_media_certification_is_off_by_default_and_owner_only(self):
+        self.register('owner_test','Propriétaire Test',owner=True)
+        settings=self.client.get('/owner/bot-settings')
+        self.assertEqual(settings.status_code,200)
+        html=settings.get_data(as_text=True)
+        self.assertIn('name="bot_auto_certify_community_media"',html)
+        self.assertNotIn('name="bot_auto_certify_community_media" checked',html)
+
+        with campus.app.app_context():
+            c=campus.get_db()
+            c.execute("INSERT INTO users(username,display_name,password_hash,requested_role,role,status,created_at,approved_at) VALUES(?,?,?,?,?,?,?,?)",(
+                'student_settings','Étudiant Paramètres',campus.generate_password_hash('motdepasse-solide-123'),'learner','learner','approved',campus.now(),campus.now()
+            ))
+            c.commit()
+        student_client=campus.app.test_client()
+        token=self.csrf(client=student_client,path='/login')
+        login=student_client.post('/login',data={'_csrf':token,'username':'student_settings','password':'motdepasse-solide-123'},follow_redirects=False)
+        self.assertIn(login.status_code,(302,303))
+        forbidden=student_client.get('/owner/bot-settings',follow_redirects=False)
+        self.assertEqual(forbidden.status_code,403)
+
     def test_assessment_parser_rejects_incomplete_questions(self):
         parsed=campus.parse_assessment_questions('Résoudre x + 2 = 5 | x = 3 | Soustraire 2 des deux côtés.',1)
         self.assertEqual(len(parsed),1)

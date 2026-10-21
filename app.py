@@ -458,7 +458,9 @@ def init_db():
       ('commercial_mode','0'),('token_price_fcfa','100'),('orange_money_number','54513398'),
       ('student_exchange_fee_percent','0'),('tutor_exchange_fee_percent','5'),
       ('commercial_commission_percent','0'),('permanent_course_publication_fee_tokens','10'),
-      ('default_course_grant_count','3'),('course_submission_cost','10'),('tutor_session_room_retention_hours','72'),('tutor_session_evaluation_min_questions','5'),('tutor_session_homework_min_questions','10')])
+      ('default_course_grant_count','3'),('course_submission_cost','10'),('tutor_session_room_retention_hours','72'),('tutor_session_evaluation_min_questions','5'),('tutor_session_homework_min_questions','10'),
+      ('bot_owner_notifications','1'),('bot_prioritize_media','1'),('bot_flag_suspicious_messages','1'),
+      ('bot_notify_uploaders','1'),('bot_auto_certify_community_media','0')])
     # Forward-compatible schema migration for existing installations.
     login_session_columns={row[1] for row in conn.execute('PRAGMA table_info(login_sessions)').fetchall()}
     if 'last_activity_at' not in login_session_columns:
@@ -758,6 +760,12 @@ def log_action(action, object_type='', object_id=None, details=''):
     get_db().execute('INSERT INTO activity_log(actor_id,action,object_type,object_id,details,ip_address,created_at) VALUES(?,?,?,?,?,?,?)',
         (user_id, action[:80], object_type[:50], object_id, details[:500], ip[:64], now()))
 
+
+def record_bot_action(c, action, object_type='', object_id=None, details=''):
+    """Store bot actions as system activity, not as if the uploading user performed them."""
+    c.execute('INSERT INTO activity_log(actor_id,action,object_type,object_id,details,ip_address,created_at) VALUES(NULL,?,?,?,?,?,?)',
+        (action[:80],object_type[:50],object_id,details[:500],'',now()))
+
 def _vapid_private_key():
     # Return an environment-provided PEM key; never persist private push keys in source.
     raw = os.environ.get('VAGABOND_VAPID_PRIVATE_KEY', '').strip()
@@ -834,8 +842,18 @@ def create_notification(c, user_id, kind, title, body='', target_url='/', event_
         return cur.lastrowid
     return None
 
+def bot_setting_enabled(c, key, default=True):
+    """Read a persisted Bot Campus task switch, with safe defaults for older databases."""
+    row=c.execute('SELECT value FROM app_settings WHERE key=?',(key,)).fetchone()
+    if not row:
+        return bool(default)
+    return str(row['value']).strip().lower() in {'1','true','yes','on'}
+
+
 def notify_owner_action(c, event_key, title, body, target_url='/admin'):
     """Send a clearly attributed bot alert for an owner action requiring attention."""
+    if not bot_setting_enabled(c,'bot_owner_notifications',True):
+        return
     owner=c.execute("SELECT id FROM users WHERE role='owner' AND status='approved' ORDER BY id LIMIT 1").fetchone()
     if owner:
         bot_title = title if str(title).casefold().startswith('bot campus') else f'Bot Campus : {title}'
@@ -1226,6 +1244,53 @@ def register_existing_media_asset(c, context_type, context_id, uploader_id, orig
     cur=c.execute('INSERT INTO shared_media_assets(uploader_id,context_type,context_id,original_name,stored_name,mime_type,size_bytes,created_at) VALUES(?,?,?,?,?,?,?,?)',(uploader_id,context_type,int(context_id),original,stored,mime_type,int(size_bytes),now()))
     return cur.lastrowid
 
+def _media_signature_matches(path, mime_type):
+    """Small, deterministic file-signature check used by Bot Campus technical triage."""
+    try:
+        with open(path,'rb') as stream:
+            head=stream.read(16)
+    except OSError:
+        return False
+    if mime_type=='image/png': return head.startswith(b'\x89PNG\r\n\x1a\n')
+    if mime_type=='image/jpeg': return head.startswith(b'\xff\xd8\xff')
+    if mime_type=='image/gif': return head.startswith((b'GIF87a',b'GIF89a'))
+    if mime_type=='image/webp': return len(head)>=12 and head[:4]==b'RIFF' and head[8:12]==b'WEBP'
+    if mime_type=='video/mp4': return len(head)>=8 and head[4:8]==b'ftyp'
+    if mime_type=='video/webm': return head.startswith(b'\x1a\x45\xdf\xa3')
+    if mime_type=='video/ogg': return head.startswith(b'OggS')
+    return False
+
+
+def bot_auto_certify_media_asset(c, asset_id):
+    """Optionally mark a general-chat upload as technically checked, never as AI content-safe."""
+    if not bot_setting_enabled(c,'bot_auto_certify_community_media',False):
+        return False
+    asset=c.execute('SELECT * FROM shared_media_assets WHERE id=?',(int(asset_id),)).fetchone()
+    if not asset or asset['status']!='pending' or asset['context_type']!='community_message':
+        return False
+    path=UPLOADS/asset['stored_name']
+    try:
+        actual_size=path.stat().st_size if path.is_file() else 0
+    except OSError:
+        actual_size=0
+    type_limit=CHAT_IMAGE_MAX_BYTES if str(asset['mime_type']).startswith('image/') else CHAT_VIDEO_MAX_BYTES
+    message=c.execute('SELECT message FROM community_messages WHERE id=?',(asset['context_id'],)).fetchone()
+    caption=(message['message'] if message else '') or ''
+    suspicious=(r'\bmenace\b',r'\bje vais te tuer\b',r'\badresse personnelle\b',r'\bmot de passe\b',r'https?://\S+.*https?://\S+')
+    # Existing text heuristics can hold an upload for owner review; automated mode does not bypass them.
+    if not path.is_file() or actual_size<=0 or actual_size>type_limit or not _media_signature_matches(path,asset['mime_type']) or any(re.search(pattern,caption,re.I) for pattern in suspicious):
+        return False
+    label='Contrôle technique automatique · Bot Campus'
+    note='Type de fichier, signature et taille contrôlés automatiquement. Le contenu visuel/sonore n’a pas été analysé par une IA ni validé humainement.'
+    updated=c.execute("UPDATE shared_media_assets SET status='certified',certification_label=?,review_note=?,reviewed_by=NULL,reviewed_at=? WHERE id=? AND status='pending'",(label,note,now(),asset_id))
+    if updated.rowcount != 1:
+        return False
+    record_bot_action(c,'bot_media_technical_validation','shared_media_asset',asset_id,'Validation technique automatique; aucune analyse visuelle sémantique')
+    if bot_setting_enabled(c,'bot_notify_uploaders',True):
+        create_notification(c,asset['uploader_id'],'media_review_result','Bot Campus : contrôle technique terminé',f'Le fichier « {asset["original_name"]} » a passé les contrôles techniques automatiques. Son contenu visuel/sonore n’a pas été analysé par une IA ni validé humainement.',url_for('community'),f'bot-media-tech:{asset_id}')
+    return True
+
+
 def save_media_asset(c, upload, context_type, context_id, uploader_id, kind='chat'):
     original,ext,size,mime_type=_allowed_media_upload(upload,kind)
     stored=('course_' if kind=='course_video' else 'chat_')+secrets.token_hex(20)+ext
@@ -1235,7 +1300,11 @@ def save_media_asset(c, upload, context_type, context_id, uploader_id, kind='cha
     if actual_size<=0 or actual_size>limit:
         target.unlink(missing_ok=True); raise ValueError('Le fichier reçu ne respecte pas la limite de taille autorisée.')
     cur=c.execute('INSERT INTO shared_media_assets(uploader_id,context_type,context_id,original_name,stored_name,mime_type,size_bytes,created_at) VALUES(?,?,?,?,?,?,?,?)',(uploader_id,context_type,int(context_id),original,stored,mime_type,actual_size,now()))
-    return cur.lastrowid
+    asset_id=cur.lastrowid
+    # The owner can opt into technical auto-validation for general-chat media only.
+    # It checks signature/size and holds suspicious captions for human review.
+    bot_auto_certify_media_asset(c,asset_id)
+    return asset_id
 
 def _asset_dict(c, asset_id):
     if not asset_id: return None
@@ -2945,8 +3014,11 @@ def community():
     c=get_db(); messages=c.execute('SELECT m.*,u.display_name,u.role AS sender_role,a.original_name AS attachment_name,a.mime_type AS attachment_mime,a.status AS attachment_status,a.certification_label AS attachment_certification_label FROM community_messages m JOIN users u ON u.id=m.user_id LEFT JOIN shared_media_assets a ON a.id=m.attachment_asset_id ORDER BY m.id DESC LIMIT 100').fetchall()[::-1]; chat_open=c.execute("SELECT value FROM app_settings WHERE key='community_open'").fetchone(); chat_open=(chat_open['value']!='0') if chat_open else True
     users=c.execute("SELECT id,display_name,role FROM users WHERE status='approved' AND id<>? ORDER BY display_name",(g.user['id'],)).fetchall()
     pref=c.execute('SELECT * FROM notification_preferences WHERE user_id=?',(g.user['id'],)).fetchone()
+    pending_media_count=0
+    if g.user['role']=='owner':
+        pending_media_count=int(c.execute("SELECT COUNT(*) FROM shared_media_assets WHERE status='pending'").fetchone()[0])
     c.execute("UPDATE notifications SET read_at=COALESCE(read_at,?) WHERE user_id=? AND kind='community_message' AND read_at IS NULL",(now(),g.user['id'])); c.commit()
-    return render_template('community.html',messages=messages,users=users,chat_open=chat_open,notification_pref=pref)
+    return render_template('community.html',messages=messages,users=users,chat_open=chat_open,notification_pref=pref,pending_media_count=pending_media_count)
 
 @app.route('/api/community/messages')
 @login_required
@@ -2970,6 +3042,8 @@ def notification_preferences_save():
 
 def flag_message_for_review(c, message_id, sender_id, message):
     # Heuristic alerts are advisory only; only the owner can decide whether to act.
+    if not bot_setting_enabled(c,'bot_flag_suspicious_messages',True):
+        return False
     patterns=(r'\bmenace\b',r'\bje vais te tuer\b',r'\badresse personnelle\b',r'\bmot de passe\b',r'https?://\S+.*https?://\S+')
     sender=c.execute('SELECT role FROM users WHERE id=?',(sender_id,)).fetchone()
     if not sender or sender['role']=='owner': return False
@@ -3003,6 +3077,9 @@ def community_send():
                 if wants_json: return jsonify({'ok':False,'error':str(exc)}),400
                 flash(str(exc),'danger'); return redirect(url_for('community'))
             c.execute('UPDATE community_messages SET attachment_asset_id=? WHERE id=?',(asset_id,cur.lastrowid))
+            saved_asset=c.execute('SELECT status,original_name FROM shared_media_assets WHERE id=?',(asset_id,)).fetchone()
+            if saved_asset and saved_asset['status']=='pending' and bot_setting_enabled(c,'bot_prioritize_media',True):
+                notify_owner_action(c,f'community-media-review:{asset_id}','Média du chat général à vérifier',f'{g.user["display_name"]} a partagé « {saved_asset["original_name"]} ». Le média attend une décision dans la file de certification.',url_for('owner_media_review')+f'#media-{asset_id}')
         flag_message_for_review(c,cur.lastrowid,g.user['id'],msg)
         recipients=c.execute("SELECT u.id FROM users u LEFT JOIN notification_preferences p ON p.user_id=u.id WHERE u.status='approved' AND u.id<>? AND COALESCE(p.community_enabled,1)=1",(g.user['id'],)).fetchall()
         for recipient in recipients:
@@ -3098,17 +3175,21 @@ def direct_chat(user_id):
 @login_required
 def inbox():
     c=get_db(); uid=g.user['id']
-    rows=c.execute('''SELECT u.id AS user_id,u.display_name,u.role,
+    rows=c.execute('''SELECT * FROM (
+      SELECT u.id AS user_id,u.display_name,u.role,
       (SELECT message FROM direct_messages d WHERE (d.sender_id=? AND d.recipient_id=u.id) OR (d.sender_id=u.id AND d.recipient_id=?) ORDER BY d.id DESC LIMIT 1) AS last_message,
       (SELECT created_at FROM direct_messages d WHERE (d.sender_id=? AND d.recipient_id=u.id) OR (d.sender_id=u.id AND d.recipient_id=?) ORDER BY d.id DESC LIMIT 1) AS last_at,
       (SELECT COUNT(*) FROM direct_messages d WHERE d.sender_id=u.id AND d.recipient_id=? AND d.read_at IS NULL) AS unread
       FROM users u WHERE u.status='approved' AND u.id<>? AND EXISTS(SELECT 1 FROM direct_messages d WHERE (d.sender_id=? AND d.recipient_id=u.id) OR (d.sender_id=u.id AND d.recipient_id=?))
+      ) AS direct_conversations
       ORDER BY COALESCE(last_at,'') DESC''',(uid,uid,uid,uid,uid,uid,uid,uid)).fetchall()
-    group_rows=c.execute('''SELECT g.id,g.name,g.description,
+    group_rows=c.execute('''SELECT * FROM (
+      SELECT g.id,g.name,g.description,
       (SELECT message FROM group_messages gm WHERE gm.group_id=g.id ORDER BY gm.id DESC LIMIT 1) AS last_message,
       (SELECT created_at FROM group_messages gm WHERE gm.group_id=g.id ORDER BY gm.id DESC LIMIT 1) AS last_at
       FROM groups_table g WHERE g.status='approved' AND (g.owner_id=? OR EXISTS(SELECT 1 FROM group_members m WHERE m.group_id=g.id AND m.user_id=?))
-      ORDER BY COALESCE(last_at,'') DESC,g.name''',(uid,uid)).fetchall()
+      ) AS group_conversations
+      ORDER BY COALESCE(last_at,'') DESC,name''',(uid,uid)).fetchall()
     contact_query=request.args.get('q','').strip()[:80]
     search_query=contact_query.lstrip('@').strip()
     contacts=[]
@@ -3262,6 +3343,53 @@ def chat_media_view(asset_id):
     response.headers['X-Content-Type-Options']='nosniff'; response.headers['Cache-Control']='private, no-store'
     return response
 
+@app.route('/owner/bot-settings', methods=['GET','POST'])
+@roles_required('owner')
+def owner_bot_settings():
+    c=get_db()
+    defaults={
+      'bot_owner_notifications':'1',
+      'bot_prioritize_media':'1',
+      'bot_flag_suspicious_messages':'1',
+      'bot_notify_uploaders':'1',
+      'bot_auto_certify_community_media':'0',
+    }
+    if request.method=='POST':
+        for key in defaults:
+            value='1' if request.form.get(key)=='on' else '0'
+            set_setting(c,key,value)
+        log_action('bot_settings_updated','settings',None,'tâches du Bot Campus mises à jour par le propriétaire')
+        c.commit()
+        flash('Les paramètres du Bot Campus ont été enregistrés. La validation automatique ne s’applique qu’aux nouveaux médias, sauf si tu lances un contrôle du stock en attente.','success')
+        return redirect(url_for('owner_bot_settings'))
+    settings={key:bot_setting_enabled(c,key,default=='1') for key,default in defaults.items()}
+    stats={
+      'pending_shared':int(c.execute("SELECT COUNT(*) FROM shared_media_assets WHERE status='pending'").fetchone()[0]),
+      'pending_community':int(c.execute("SELECT COUNT(*) FROM shared_media_assets WHERE status='pending' AND context_type='community_message'").fetchone()[0]),
+      'pending_session':int(c.execute("SELECT COUNT(*) FROM tutor_session_media WHERE status='pending'").fetchone()[0]),
+      'certified_auto':int(c.execute("SELECT COUNT(*) FROM shared_media_assets WHERE status='certified' AND certification_label LIKE 'Contrôle technique automatique%'").fetchone()[0]),
+    }
+    recent_bot_actions=c.execute("SELECT a.id,a.action,a.object_type,a.object_id,a.details,a.created_at,u.display_name AS actor_name FROM activity_log a LEFT JOIN users u ON u.id=a.actor_id WHERE a.action IN ('bot_media_technical_validation','bot_media_backlog_processed','bot_settings_updated') ORDER BY a.id DESC LIMIT 15").fetchall()
+    return render_template('owner_bot_settings.html',settings=settings,stats=stats,recent_bot_actions=recent_bot_actions)
+
+
+@app.route('/owner/bot-settings/run-media-validation', methods=['POST'])
+@roles_required('owner')
+def owner_bot_run_media_validation():
+    c=get_db()
+    if not bot_setting_enabled(c,'bot_auto_certify_community_media',False):
+        flash('Active d’abord « Validation technique automatique des médias du chat général ». Aucun média n’a été modifié.','warning')
+        return redirect(url_for('owner_bot_settings'))
+    rows=c.execute("SELECT id FROM shared_media_assets WHERE status='pending' AND context_type='community_message' ORDER BY id ASC LIMIT 1000").fetchall()
+    changed=0
+    for row in rows:
+        if bot_auto_certify_media_asset(c,row['id']): changed+=1
+    log_action('bot_media_backlog_processed','shared_media_asset',None,f'{changed} média(s) validé(s) techniquement; {len(rows)-changed} conservé(s) pour examen manuel')
+    c.commit()
+    flash(f'Bot Campus a traité {len(rows)} média(s) en attente : {changed} validé(s) techniquement, {len(rows)-changed} laissé(s) en examen manuel. Le contrôle ne remplace pas l’analyse visuelle humaine.','success' if changed else 'info')
+    return redirect(url_for('owner_bot_settings'))
+
+
 @app.route('/owner/media-review')
 @roles_required('owner')
 def owner_media_review():
@@ -3295,7 +3423,9 @@ def owner_review_media(asset_id):
         flash('Indique pourquoi le fichier ne peut pas être certifié.','danger'); return redirect(url_for('owner_media_review'))
     status='certified' if decision=='certify' else 'rejected'
     c.execute('UPDATE shared_media_assets SET status=?,certification_label=?,review_note=?,reviewed_by=?,reviewed_at=? WHERE id=?',(status,label if status=='certified' else '',note,g.user['id'],now(),asset_id))
-    create_notification(c,asset['uploader_id'],'media_review_result','Vérification d’un contenu',f'Le fichier « {asset["original_name"]} » a été {"certifié" if status=="certified" else "refusé"}. {label if status=="certified" else note}',url_for('owner_media_review'),f'media-review:{asset_id}:{status}')
+    if bot_setting_enabled(c,'bot_notify_uploaders',True):
+        recipient_url=url_for('community') if asset['context_type']=='community_message' else url_for('notifications_page')
+        create_notification(c,asset['uploader_id'],'media_review_result','Vérification d’un contenu',f'Le fichier « {asset["original_name"]} » a été {"certifié" if status=="certified" else "refusé"}. {label if status=="certified" else note}',recipient_url,f'media-review:{asset_id}:{status}')
     if asset['context_type']=='course_video' and status=='rejected':
         course=c.execute('SELECT id,status FROM courses WHERE id=?',(asset['context_id'],)).fetchone()
         if course: c.execute("UPDATE courses SET status=CASE WHEN status='published' THEN 'pending_review' ELSE status END,updated_at=? WHERE id=?",(now(),course['id']))
@@ -4822,6 +4952,9 @@ def admin_action_queue():
     add('groups','Demandes de groupes',c.execute("SELECT COUNT(*) FROM group_requests WHERE status='pending'").fetchone()[0],url_for('admin_group_requests'),owner or admin_has_permission('manage_groups'))
     add('tokens','Demandes de jetons',c.execute("SELECT COUNT(*) FROM token_requests WHERE status='pending'").fetchone()[0],url_for('admin')+'#jetons',owner or admin_has_permission('manage_tokens'))
     add('reports','Signalements à examiner',c.execute("SELECT COUNT(*) FROM moderation_reports WHERE status='pending'").fetchone()[0],url_for('owner_reports') if owner else url_for('community_moderation'),owner or admin_has_permission('moderate_community'))
+    if owner and bot_setting_enabled(c,'bot_prioritize_media',True):
+        pending_media=int(c.execute("SELECT COUNT(*) FROM shared_media_assets WHERE status='pending'").fetchone()[0]) + int(c.execute("SELECT COUNT(*) FROM tutor_session_media WHERE status='pending'").fetchone()[0])
+        add('media_review','Médias à certifier',pending_media,url_for('owner_media_review'),True)
     add('workspaces','Espaces privés actifs',c.execute("SELECT COUNT(*) FROM tutor_workspaces WHERE status='active'").fetchone()[0],url_for('workspaces_page'),owner or admin_has_permission('manage_workspaces'))
     add('payments','Paiements commerciaux à vérifier',c.execute("SELECT COUNT(*) FROM token_payment_requests WHERE status IN ('awaiting_proof','pending_review')").fetchone()[0],url_for('owner_commerce')+'#paiements',owner)
     add('access_requests','Demandes d’accès aux cours',c.execute("SELECT COUNT(*) FROM course_access_requests WHERE status='pending'").fetchone()[0],url_for('owner_commerce')+'#acces-cours',owner)
@@ -5378,7 +5511,8 @@ def owner_review_tutor_session_media(media_id):
         flash('Indique pourquoi le fichier ne peut pas être certifié.','danger'); return redirect(url_for('owner_media_review')+'#session-media')
     status='certified' if decision=='certify' else 'rejected'
     c.execute('UPDATE tutor_session_media SET status=?,certification_label=?,review_note=?,reviewed_by=?,reviewed_at=? WHERE id=?',(status,label if status=='certified' else '',note,g.user['id'],now(),media_id))
-    create_notification(c,asset['uploader_id'],'session_media_review','Contrôle de média de séance',f'Le média « {asset["original_name"]} » a été {"certifié" if status=="certified" else "refusé"}. {label if status=="certified" else note}',url_for('tutor_sessions')+f'#session-{asset["session_id"]}',f'session-media-review:{media_id}:{status}')
+    if bot_setting_enabled(c,'bot_notify_uploaders',True):
+        create_notification(c,asset['uploader_id'],'session_media_review','Contrôle de média de séance',f'Le média « {asset["original_name"]} » a été {"certifié" if status=="certified" else "refusé"}. {label if status=="certified" else note}',url_for('tutor_sessions')+f'#session-{asset["session_id"]}',f'session-media-review:{media_id}:{status}')
     log_action('tutor_session_media_reviewed','tutor_session_media',media_id,f'{status}; label={label}; note={note}'); c.commit()
     flash('Certification enregistrée.' if status=='certified' else 'Média refusé et masqué aux autres participants.', 'success')
     return redirect(url_for('owner_media_review')+'#session-media')

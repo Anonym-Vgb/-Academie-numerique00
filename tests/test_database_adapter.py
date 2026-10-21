@@ -108,6 +108,18 @@ class PostgreSQLTranslationTests(unittest.TestCase):
             conn.close()
         self.assertTrue(calls.get("closed"))
 
+    def test_inbox_orders_aliases_from_derived_tables_for_postgres(self):
+        # PostgreSQL does not permit a SELECT alias inside an ORDER BY expression
+        # at the same query level. The inbox must expose last_at through a derived
+        # table before applying COALESCE to it.
+        source = (Path(__file__).resolve().parents[1] / 'app.py').read_text(encoding='utf-8')
+        start = source.index("@app.route('/messages')")
+        end = source.index("@app.route('/api/unread-counts')", start)
+        inbox = source[start:end]
+        self.assertIn('SELECT * FROM (', inbox)
+        self.assertRegex(inbox, r"\) AS direct_conversations\s+ORDER BY COALESCE\(last_at,''\) DESC")
+        self.assertRegex(inbox, r"\) AS group_conversations\s+ORDER BY COALESCE\(last_at,''\) DESC,name")
+
     def test_sqlite_fallback_still_works(self):
         old_url = __import__('os').environ.pop('DATABASE_URL', None)
         try:

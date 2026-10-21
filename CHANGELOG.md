@@ -1,4 +1,25 @@
+## Correctif Bot Campus — certification des médias et paramètres propriétaire (2026-10-21)
+
+- Ajout d’un accès direct « Certifier les médias » et « Paramètres Bot » depuis le chat général, la console et la navigation du propriétaire.
+- Les médias en attente dans le chat général affichent un lien direct vers leur dossier de vérification ; la file prioritaire du propriétaire compte les médias partagés et ceux des séances.
+- Nouvelle page propriétaire `/owner/bot-settings` pour gérer les alertes, la priorité des médias, les signalements heuristiques de messages, les notifications aux auteurs et le contrôle technique automatique des médias du chat général.
+- La validation automatique est désactivée par défaut. Si elle est activée, elle vérifie la présence du fichier, la taille et la signature binaire déclarée, ainsi que quelques motifs de prudence dans le texte lié. Elle ne fait aucune analyse sémantique des images/vidéos ; les contrôles qui échouent restent en attente d’un examen humain. Les salons de tutorat, messages privés, groupes et ressources de cours restent exclus de cette automatisation.
+- Ajout d’un journal explicite des actions automatiques de Bot Campus, avec un acteur système plutôt qu’un faux utilisateur propriétaire.
+- Ajout de tests d’intégration pour l’accès du propriétaire à la page de certification/paramètres, la priorité des médias et la restriction de la page aux propriétaires.
+- Vérifications statiques : compilation Python, analyse Jinja des gabarits et syntaxe des scripts. Les tests Flask et PostgreSQL en conditions réelles restent à exécuter après déploiement ; Flask n’est pas installé dans l’environnement de préparation et le réseau d’installation des dépendances est indisponible.
+
+---
+
 ## Journal des versions — Campus Numérique
+
+## Correctif 1.5.1 — Chat individuel sur PostgreSQL (2026-10-21)
+
+- Correction de l’erreur HTTP 500 sur `/messages` : PostgreSQL n’autorise pas l’utilisation d’un alias de colonne (`last_at`) à l’intérieur d’une expression `COALESCE` dans le `ORDER BY` du même niveau de requête.
+- Le tri des conversations privées et de groupes est maintenant effectué à partir d’une table dérivée, où `last_at` est une colonne disponible ; le tri des groupes utilise le nom exposé par cette table dérivée.
+- Ajout d’un test de régression statique pour les deux requêtes et exécution directe de ces requêtes sur une base SQLite de test avec des exemples de message privé et de groupe.
+- Vérifications : compilation Python réussie, 11 tests hors ligne du connecteur réussis, requêtes privées/groupes exécutées sur SQLite avec résultats attendus. Le test PostgreSQL réel et l’intégration Flask complète restent à confirmer après déploiement, car l’environnement de préparation ne dispose pas des dépendances Flask ni d’un accès réseau pour les installer.
+
+---
 
 ## 1.5.1 — Sécurité, duels live, paiements et connecteur PostgreSQL (2026-10-21)
 
