@@ -1,5 +1,18 @@
 # Journal des versions — Campus Numérique
 
+
+## 1.5.1 — Sessions renforcées, notifications bot et priorités en direct (2026-10-21)
+- Renforcement du contrôle d’accès par onglet : seuls les clics ordinaires dans l’onglet courant transmettent son marqueur. Les clics modifiés, téléchargements, formulaires externes et liens ouverts dans un nouvel onglet ne récupèrent plus ce marqueur.
+- Les redirections internes après un formulaire conservent le marqueur de l’onglet, afin que les actions classiques continuent de fonctionner dans leur onglet après la réponse du serveur.
+- Conservation de la session de connexion unique par compte : une nouvelle connexion remplace l’ancienne session active, qui est refusée à la prochaine requête protégée. Les pages authentifiées restent désactivées du cache navigateur.
+- Détection complémentaire des marqueurs de session clonés entre onglets lorsque `BroadcastChannel` est disponible. Cette mesure renforce le contrôle d’onglet sans prétendre remplacer la session unique imposée côté serveur.
+- La file prioritaire du propriétaire expose les demandes d’accès aux cours, et le centre de surveillance en direct affiche leur nombre. La console et la surveillance suspendent leurs interrogations périodiques lorsque l’onglet est en arrière-plan, puis actualisent au retour.
+- Le Bot Campus notifie l’étudiant et le propriétaire lors d’une demande d’accès ; le résultat de la décision est notifié à l’étudiant sous une signature cohérente de bot.
+- Le tableau de bord de gestion présente également un accès direct et permanent aux demandes d’accès aux cours.
+- Simplification des messages utilisateur lors de l’indisponibilité du compte propriétaire : les noms de variables de déploiement ne sont plus affichés à l’utilisateur final.
+- Tests statiques ciblés ajoutés pour le maintien du marqueur après redirection, les notifications de demande d’accès et la mesure des demandes en attente.
+- Contrôles statiques réalisés : compilation Python réussie, analyse Jinja des 83 gabarits réussie et analyse syntaxique JavaScript des 7 blocs modifiés réussie avec Node.js. Les tests Flask d’intégration n’ont pas pu s’exécuter dans l’environnement de préparation car Flask n’y est pas installé ; ils restent à lancer dans l’environnement de déploiement ou un environnement disposant des dépendances.
+
 ## 1.5.0 — Séances de tutorat temporisées et verrouillage pédagogique (2026-10-21)
 - Le démarrage d’une séance crée côté serveur l’heure de début, la fin calculée selon la durée réservée et l’expiration des ressources de l’élève 72 heures après la fin du créneau.
 - À l’échéance, le serveur retire au tuteur l’accès au salon en direct, ferme l’envoi des messages et des médias, arrête les signaux d’appel WebRTC et rend visibles à l’élève le mini-cours, l’évaluation et le devoir qui ont été préparés.

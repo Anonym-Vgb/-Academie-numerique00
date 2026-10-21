@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from flask import Flask, abort, flash, g, jsonify, make_response, redirect, render_template, request, session, url_for, send_file
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urlencode, urlsplit, urlunsplit
 
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get('VAGABOND_DATA_DIR', BASE / 'data')); DATA.mkdir(parents=True, exist_ok=True)
@@ -725,9 +725,11 @@ def create_notification(c, user_id, kind, title, body='', target_url='/', event_
     return None
 
 def notify_owner_action(c, event_key, title, body, target_url='/admin'):
+    """Send a clearly attributed bot alert for an owner action requiring attention."""
     owner=c.execute("SELECT id FROM users WHERE role='owner' AND status='approved' ORDER BY id LIMIT 1").fetchone()
     if owner:
-        create_notification(c,owner['id'],'approval_required',title,body,target_url,event_key)
+        bot_title = title if str(title).casefold().startswith('bot campus') else f'Bot Campus : {title}'
+        create_notification(c,owner['id'],'approval_required',bot_title,body,target_url,event_key)
 
 def notify_user_ids(c, user_ids, kind, title, body, target_url='/', event_prefix=''):
     for uid in sorted(set(int(x) for x in user_ids if x is not None)):
@@ -737,10 +739,25 @@ def csrf_token():
     if '_csrf' not in session: session['_csrf'] = secrets.token_urlsafe(32)
     return session['_csrf']
 
-def activate_login_session(user_id):
-    """Replace any other active login for this account and issue a fresh session token."""
+def _valid_tab_token(value):
+    return isinstance(value, str) and 32 <= len(value) <= 120 and bool(re.fullmatch(r'[A-Za-z0-9_-]+', value))
+
+
+def _with_tab_token(target, token):
+    """Keep the active browser-tab marker on a safe local redirect target."""
+    if not isinstance(target, str) or not target.startswith('/') or target.startswith('//') or not _valid_tab_token(token):
+        return url_for('dashboard')
+    parts = urlsplit(target)
+    query = parse_qs(parts.query, keep_blank_values=True)
+    query['tab_session'] = [token]
+    return urlunsplit(('', '', parts.path or '/', urlencode(query, doseq=True), parts.fragment))
+
+
+def activate_login_session(user_id, tab_token=None):
+    """Replace any other active login for this account and bind the login to one browser tab."""
     session.clear()
     sid = secrets.token_urlsafe(40)
+    tab_token = tab_token if _valid_tab_token(tab_token) else secrets.token_urlsafe(32)
     started = time.time()
     c = get_db()
     c.execute('''INSERT INTO login_sessions(user_id,session_id,started_at) VALUES(?,?,?)
@@ -749,6 +766,7 @@ def activate_login_session(user_id):
     c.commit()
     session['user_id'] = int(user_id)
     session['auth_session_id'] = sid
+    session['auth_tab_session'] = tab_token
     session['auth_started_at'] = started
     session['auth_last_activity_at'] = started
     session.permanent = False
@@ -817,19 +835,50 @@ def load_user_and_check_csrf():
                 get_db().commit()
         elif not sid or not active or not secrets.compare_digest(str(active['session_id']), str(sid)):
             invalid_reason = 'Ce compte a été connecté sur une autre session. Cette session a été fermée.'
+
         if invalid_reason:
             session.clear()
             g.user = None
             flash(invalid_reason, 'warning')
             if request.method == 'POST':
                 if request.is_json or request.path.startswith('/api/'):
-                    return jsonify({'ok': False, 'error': invalid_reason, 'reauthenticate': True}), 401
+                    response = jsonify({'ok': False, 'error': invalid_reason, 'reauthenticate': True})
+                    response.status_code = 401
+                    response.headers['Cache-Control'] = 'no-store'
+                    return response
                 return redirect(url_for('login'))
         else:
-            g.user = get_db().execute('SELECT * FROM users WHERE id=?', (auth_user_id,)).fetchone()
-            if g.user is None:
-                get_db().execute('DELETE FROM login_sessions WHERE user_id=?', (auth_user_id,)); get_db().commit()
+            tab_candidate = (request.args.get('tab_session') or request.headers.get('X-Tab-Session') or
+                             request.form.get('_tab_session'))
+            if not tab_candidate and request.is_json:
+                tab_candidate = (request.get_json(silent=True) or {}).get('tab_session')
+            expected_tab = session.get('auth_tab_session', '')
+            tab_valid = (_valid_tab_token(tab_candidate) and _valid_tab_token(expected_tab) and
+                         secrets.compare_digest(str(tab_candidate), str(expected_tab)))
+            tab_check_applies = (not app.testing and request.endpoint != 'static' and
+                                 not request.path.startswith('/static/') and request.endpoint != 'login')
+            if tab_check_applies and not tab_valid:
+                # Do not clear the cookie: cookies are shared between tabs. Return only this
+                # request to login; logging in there rotates login_sessions and invalidates the old tab.
+                g.user = None
+                flash('Pour ta sécurité, connecte-toi dans ce nouvel onglet. Un seul onglet/session peut rester actif pour ce compte.', 'warning')
+                if request.path.startswith('/api/') or request.is_json or request.accept_mimetypes.best == 'application/json':
+                    response = jsonify({'ok': False, 'error': 'Connexion requise dans cet onglet.', 'reauthenticate': True})
+                    response.status_code = 401
+                    response.headers['Cache-Control'] = 'no-store'
+                    return response
+                return redirect(url_for('login', tab_required='1', next=request.path))
+
+            # The login screen may be opened in an unbound tab so the user can sign in there.
+            # It must not inherit the existing tab's authenticated shell.
+            if request.endpoint == 'login' and not tab_valid:
+                g.user = None
             else:
+                g.user = get_db().execute('SELECT * FROM users WHERE id=?', (auth_user_id,)).fetchone()
+            if g.user is None and request.endpoint != 'login':
+                get_db().execute('DELETE FROM login_sessions WHERE user_id=?', (auth_user_id,))
+                get_db().commit()
+            elif g.user is not None:
                 # Polling must not keep an unattended account alive indefinitely. Only normal
                 # navigations/actions update activity; a dedicated endpoint handles user activity.
                 exempt = (request.path == '/api/presence/heartbeat' or request.path == '/api/unread-counts' or
@@ -837,6 +886,7 @@ def load_user_and_check_csrf():
                            (request.path.endswith('/messages') or request.path.endswith('/voice-signals') or request.path.endswith('/status'))))
                 if not exempt:
                     session['auth_last_activity_at'] = time.time()
+
     if g.user is not None and g.user['role'] != 'owner':
         ban=get_db().execute('SELECT expires_at FROM temporary_bans WHERE user_id=?',(g.user['id'],)).fetchone()
         if ban and parse_dt(ban['expires_at']) <= datetime.now(timezone.utc):
@@ -848,8 +898,6 @@ def load_user_and_check_csrf():
         candidates = [request.headers.get('X-CSRFToken',''), request.form.get('_csrf','')]
         if request.is_json:
             candidates.append((request.get_json(silent=True) or {}).get('_csrf',''))
-        # Some AJAX clients attach a stale header while the form body has a newer token.
-        # Accept any matching candidate, but never accept a token not bound to this session.
         valid = bool(expected) and any(token and secrets.compare_digest(str(token), str(expected)) for token in candidates)
         if not valid:
             message = 'Jeton de sécurité invalide. Recharge la page puis réessaie.'
@@ -870,14 +918,28 @@ def load_user_and_check_csrf():
 
 @app.after_request
 def prevent_stale_session_pages(response):
-    # Authenticated pages and links should never be cached or leak URL/referrer data.
+    # Authenticated pages must not be cached. Also preserve the tab marker across
+    # POST/Redirect/GET so ordinary actions continue in the same authenticated tab.
     if response.mimetype == 'text/html' or getattr(g, 'user', None):
         response.headers['Cache-Control'] = 'private, no-store, max-age=0, must-revalidate'
         response.headers['Pragma'] = 'no-cache'
         response.headers['Expires'] = '0'
+    token = session.get('auth_tab_session', '') if getattr(g, 'user', None) else ''
+    if response.status_code in (301, 302, 303, 307, 308) and _valid_tab_token(token):
+        location = response.headers.get('Location', '')
+        if location.startswith('/') and not location.startswith('//'):
+            parsed_location = urlsplit(location)
+            # Don't bind the login screen to the existing account session: it may be
+            # intentionally opened in another tab to start a fresh login.
+            if parsed_location.path not in (url_for('login'), url_for('logout')) and not parsed_location.path.startswith('/static/'):
+                response.headers['Location'] = _with_tab_token(location, token)
     response.headers.setdefault('Referrer-Policy', 'no-referrer')
     response.headers.setdefault('X-Content-Type-Options', 'nosniff')
     response.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
+    response.headers.setdefault('Permissions-Policy', 'camera=(), microphone=(self), geolocation=(), payment=(), usb=()')
+    response.headers.setdefault('Cross-Origin-Opener-Policy', 'same-origin')
+    if app.config.get('SESSION_COOKIE_SECURE'):
+        response.headers.setdefault('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
     return response
 
 
@@ -1276,7 +1338,7 @@ def register():
         elif wants_owner and owner_exists:
             flash('Le poste de propriétaire est déjà attribué. Choisis un autre type de compte.', 'danger')
         elif wants_owner and not owner_registration_pin_ready():
-            flash('La création du propriétaire est désactivée : configure VAGABOND_OWNER_REGISTRATION_PIN dans Render → Environment, puis redéploie.', 'danger')
+            flash('La création du propriétaire est temporairement indisponible. Contacte le responsable du campus.', 'danger')
         elif wants_owner and not secrets.compare_digest(owner_pin, OWNER_REGISTRATION_PIN):
             _record_owner_pin_failure(c)
             flash('Clé propriétaire incorrecte. Vérifie la clé configurée dans Render.', 'danger')
@@ -1288,7 +1350,7 @@ def register():
                 if wants_owner and owner_now:
                     c.rollback(); flash('Le poste de propriétaire vient d’être attribué. Choisis un autre type de compte.', 'danger')
                 elif wants_owner and not owner_registration_pin_ready():
-                    c.rollback(); flash('Configure VAGABOND_OWNER_REGISTRATION_PIN dans Render → Environment avant de créer le compte propriétaire.', 'danger')
+                    c.rollback(); flash('La création du propriétaire est temporairement indisponible. Contacte le responsable du campus.', 'danger')
                 elif wants_owner and not secrets.compare_digest(owner_pin, OWNER_REGISTRATION_PIN):
                     c.rollback(); _record_owner_pin_failure(c); flash('Clé propriétaire incorrecte.', 'danger')
                 else:
@@ -1304,12 +1366,18 @@ def register():
                     uid=cur.lastrowid
                     if not wants_owner:
                         log_action('admission_bot_approved','user',uid,f'role={requested}; règles de formulaire valides')
+                        create_notification(c,uid,'bot_action','Bot Campus : compte créé',
+                            f"J’ai traité ton inscription comme {ROLES.get(requested, requested)}. Tu peux maintenant te connecter avec tes identifiants.",
+                            url_for('login'),f'admission-result:{uid}')
+                        notify_owner_action(c, f'admission-bot:{uid}', 'Bot Campus : inscription traitée',
+                            f"Le bot a créé le compte de {display} (@{username}) comme {ROLES.get(requested, requested)}. Le compte peut maintenant se connecter.",
+                            url_for('admin') + '#inscriptions')
                     log_action('account_registered','user',uid,'Création propriétaire par case + PIN' if wants_owner else f'Inscription traitée par assistant d’admission : {requested}')
                     c.commit()
                     if wants_owner:
                         _clear_owner_pin_failures(c)
                         seed_starter_content(uid)
-                        activate_login_session(uid); log_action('login','user',uid,'Connexion initiale du propriétaire'); get_db().commit(); flash('Ton compte propriétaire est prêt. Protège soigneusement tes identifiants.', 'success'); return redirect(url_for('dashboard'))
+                        activate_login_session(uid, request.form.get('tab_nonce')); log_action('login','user',uid,'Connexion initiale du propriétaire; onglet unique'); get_db().commit(); flash('Ton compte propriétaire est prêt. Protège soigneusement tes identifiants.', 'success'); return redirect(_with_tab_token(url_for('dashboard'), session.get('auth_tab_session','')))
                     flash('L’assistant d’admission a accepté ta demande comme '+ROLES.get(requested, requested)+'. Tu peux consulter ce statut sans ouvrir de session, puis te connecter séparément.', 'success')
                     return redirect(url_for('track_registration', username=username))
             except sqlite3.IntegrityError:
@@ -1328,11 +1396,12 @@ def login():
         elif user['status']=='suspended': flash('Ce compte est suspendu. Contacte le propriétaire.', 'danger')
         elif user['status']!='approved': flash('Ton compte attend encore l’approbation du propriétaire.', 'warning')
         else:
-            activate_login_session(user['id'])
+            activate_login_session(user['id'], request.form.get('tab_nonce'))
             get_db().execute('UPDATE users SET last_login_at=? WHERE id=?',(now(),user['id']))
-            log_action('login','user',user['id'],'Connexion réussie; session unique avec expiration après 5 minutes d’inactivité')
+            log_action('login','user',user['id'],'Connexion réussie; session unique par compte et onglet dédié')
             get_db().commit()
-            return redirect(safe_redirect_target(request.args.get('next')))
+            target = safe_redirect_target(request.args.get('next'))
+            return redirect(_with_tab_token(target, session.get('auth_tab_session','')))
     return render_template('auth.html', mode='login')
 
 @app.route('/logout', methods=['POST'])
@@ -2108,6 +2177,7 @@ def admin():
       'users':c.execute('SELECT COUNT(*) FROM users').fetchone()[0],
       'pending_users':c.execute("SELECT COUNT(*) FROM users WHERE status='pending'").fetchone()[0],
       'pending_courses':c.execute("SELECT COUNT(*) FROM courses WHERE status='pending_review'").fetchone()[0],
+      'pending_access_requests':c.execute("SELECT COUNT(*) FROM course_access_requests WHERE status='pending'").fetchone()[0],
       'published_courses':c.execute("SELECT COUNT(*) FROM courses WHERE status='published'").fetchone()[0],
       'pending_tokens':c.execute("SELECT COUNT(*) FROM token_requests WHERE status='pending'").fetchone()[0],
       'teachers':c.execute("SELECT COUNT(*) FROM users WHERE role='teacher' AND status='approved'").fetchone()[0],
@@ -2155,6 +2225,7 @@ def admin_monitoring_data():
       'open_reports':c.execute("SELECT COUNT(*) FROM moderation_reports WHERE status='pending'").fetchone()[0],
       'failed_logins_24h':c.execute("SELECT COUNT(*) FROM activity_log WHERE action='login_failed' AND created_at>=?",(day_cutoff,)).fetchone()[0],
       'pending_courses':c.execute("SELECT COUNT(*) FROM courses WHERE status='pending_review'").fetchone()[0],
+      'pending_access_requests':c.execute("SELECT COUNT(*) FROM course_access_requests WHERE status='pending'").fetchone()[0],
     }
     online=c.execute('''SELECT u.id,u.display_name,u.username,u.role,p.current_area,p.last_seen_at
       FROM user_presence p JOIN users u ON u.id=p.user_id
@@ -4219,6 +4290,7 @@ def admin_action_queue():
     add('reports','Signalements à examiner',c.execute("SELECT COUNT(*) FROM moderation_reports WHERE status='pending'").fetchone()[0],url_for('owner_reports') if owner else url_for('community_moderation'),owner or admin_has_permission('moderate_community'))
     add('workspaces','Espaces privés actifs',c.execute("SELECT COUNT(*) FROM tutor_workspaces WHERE status='active'").fetchone()[0],url_for('workspaces_page'),owner or admin_has_permission('manage_workspaces'))
     add('payments','Paiements commerciaux à vérifier',c.execute("SELECT COUNT(*) FROM token_payment_requests WHERE status IN ('awaiting_proof','pending_review')").fetchone()[0],url_for('owner_commerce')+'#paiements',owner)
+    add('access_requests','Demandes d’accès aux cours',c.execute("SELECT COUNT(*) FROM course_access_requests WHERE status='pending'").fetchone()[0],url_for('owner_commerce')+'#acces-cours',owner)
     add('cashouts','Conversions à payer',c.execute("SELECT COUNT(*) FROM cashout_requests WHERE status='pending'").fetchone()[0],url_for('owner_commerce')+'#retraits',owner)
     add('commerce_sessions','Séances commerciales à suivre',c.execute("SELECT COUNT(*) FROM tutor_sessions WHERE status IN ('requested','in_progress','awaiting_confirmation','disputed')").fetchone()[0],url_for('owner_commerce')+'#sessions',owner)
     return jsonify({'actions':actions,'total':sum(a['count'] for a in actions),'generated_at':now(),'refresh_seconds':5})
@@ -4463,8 +4535,9 @@ def course_access():
         if pending: flash('Tu as déjà une demande d’accès en attente.','info')
         else:
             cur=c.execute('INSERT INTO course_access_requests(student_id,requested_count,created_at) VALUES(?,?,?)',(g.user['id'],count,now()))
-            notify_owner_action(c,f'course-access:{cur.lastrowid}','Demande d’accès aux cours',f'{g.user["display_name"]} demande un accès à {count} cours de base.',url_for('owner_commerce')+'#acces-cours')
-            log_action('course_access_request_created','course_access_request',cur.lastrowid,f'requested={count}'); c.commit(); flash('Demande envoyée. Tu peux revenir ici pour consulter la décision.','success')
+            notify_owner_action(c,f'course-access:{cur.lastrowid}','Bot Campus : demande d’accès reçue',f'{g.user["display_name"]} demande {count} cours de base. La demande est ajoutée aux actions prioritaires.',url_for('admin')+'#owner-action-priority')
+            create_notification(c,g.user['id'],'bot_action','Bot Campus : demande enregistrée',f'J’ai enregistré ta demande pour {count} cours. Le propriétaire a été averti et la demande est placée dans les priorités.',url_for('course_access'),f'course-access-submitted:{cur.lastrowid}')
+            log_action('course_access_request_created','course_access_request',cur.lastrowid,f'requested={count}; bot notification sent to owner and student'); c.commit(); flash('Demande envoyée. Elle est visible dans les priorités du propriétaire.','success')
         return redirect(url_for('course_access'))
     rows=c.execute('SELECT * FROM course_access_requests WHERE student_id=? ORDER BY id DESC LIMIT 20',(g.user['id'],)).fetchall()
     grants=c.execute("SELECT c.title,c.subject,e.created_at FROM enrollments e JOIN courses c ON c.id=e.course_id WHERE e.user_id=? AND e.source='owner_random_grant' ORDER BY e.created_at DESC",(g.user['id'],)).fetchall()
@@ -4491,7 +4564,7 @@ def review_course_access_request(request_id):
             status='approved'; body=f'Le propriétaire a ouvert {len(selected)} cours au hasard dans ton espace.'
         else: status='rejected'; body=note or 'La demande d’accès aux cours de base a été refusée.'
         c.execute('UPDATE course_access_requests SET status=?,reviewed_by=?,reviewed_at=?,granted_course_ids=?,note=? WHERE id=?',(status,g.user['id'],now(),json.dumps(selected),note,request_id))
-        create_notification(c,row['student_id'],'course_access_decision','Demande d’accès traitée',body,url_for('course_access'),f'course-access-result:{request_id}')
+        create_notification(c,row['student_id'],'bot_action','Bot Campus : demande d’accès traitée',body,url_for('course_access'),f'course-access-result:{request_id}')
         log_action('course_access_request_reviewed','course_access_request',request_id,f'{status}; selected={selected}')
         c.commit(); flash(f'Demande traitée. {len(selected)} accès attribués.' if selected else 'Demande refusée.','success')
     except sqlite3.Error:

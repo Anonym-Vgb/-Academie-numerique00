@@ -3,7 +3,7 @@
 {% block content %}
 <div class="auth-layout">
   <section class="auth-aside">
-    <span class="eyebrow">CAMPUS NUMÉRIQUE · CAMPUS NUMÉRIQUE</span>
+    <span class="eyebrow">CAMPUS NUMÉRIQUE · ESPACE SÉCURISÉ</span>
     <h1>{{ 'Construis ton parcours.' if mode=='register' else 'Ravi de te revoir.' }}</h1>
     <p>Un espace pour apprendre, enseigner et progresser dans un environnement organisé.</p>
     <ul class="check-list"><li>Un espace adapté à ton rôle</li><li>Des contenus pédagogiques suivis</li><li>Des accès contrôlés et sécurisés</li></ul>
@@ -11,14 +11,14 @@
   <section class="panel auth-panel">
     <h2>{{ 'Créer un compte' if mode=='register' else 'Connexion' }}</h2>
     <p class="muted">{{ 'Choisis le type de compte qui correspond à ton utilisation du campus.' if mode=='register' else 'Connecte-toi avec ton identifiant et ton mot de passe.' }}</p>
-    <form method="post"><input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <form method="post"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><input type="hidden" name="tab_nonce" value="">
       {% if mode=='register' %}<label>Nom complet ou nom affiché<input name="display_name" required minlength="2" maxlength="80" autocomplete="name"></label>{% endif %}
       <label>Identifiant<input name="username" required minlength="3" maxlength="32" autocomplete="username"></label>
       <label>Mot de passe<input type="password" name="password" required {% if mode=='register' %}minlength="10"{% endif %} autocomplete="{{ 'new-password' if mode=='register' else 'current-password' }}"></label>
       {% if mode=='register' %}
       <label>Type de compte demandé<select name="requested_role"><option value="learner">Étudiant</option><option value="teacher">Tuteur / enseignant</option></select></label>
-      {% if owner_available %}<div class="owner-claim-card"><label class="checkbox-label"><input id="claim-owner-toggle" type="checkbox" name="claim_owner" value="1"><span><strong>Créer le compte propriétaire du campus</strong><small>Cette option apparaît uniquement si aucun propriétaire n’existe. Coche-la puis saisis le PIN administrateur configuré par le propriétaire.</small></span></label><label id="owner-pin-wrap" hidden>PIN de création du propriétaire<input name="owner_pin" type="password" autocomplete="off" maxlength="128" placeholder="Saisir la clé configurée dans Render"><small>La clé est vérifiée côté serveur et n’est jamais enregistrée.</small></label>{% if not owner_pin_configured %}<p class="fineprint">L’option est visible, mais la création est désactivée jusqu’à ce que tu configures <code>VAGABOND_OWNER_REGISTRATION_PIN</code> dans Render → Environment, puis redéploies. Le PIN doit correspondre exactement à la valeur configurée dans Render → Environment.</p>{% endif %}</div>{% endif %}
-      <p class="fineprint">L’assistant accepte automatiquement les demandes Étudiant/Tuteur dont les champs sont valides. Il ne vérifie pas l’identité réelle.</p>
+      {% if owner_available %}<div class="owner-claim-card"><label class="checkbox-label"><input id="claim-owner-toggle" type="checkbox" name="claim_owner" value="1"><span><strong>Créer le compte propriétaire du campus</strong><small>Cette option est disponible uniquement si aucun propriétaire n’est encore désigné.</small></span></label><label id="owner-pin-wrap" hidden>Code propriétaire<input name="owner_pin" type="password" autocomplete="off" maxlength="128" placeholder="Saisir le code remis par le responsable"><small>Ce code vérifie que la création du compte est autorisée.</small></label>{% if not owner_pin_configured %}<p class="fineprint">La création de ce compte n’est pas encore disponible.</p>{% endif %}</div>{% endif %}
+      <p class="fineprint">Les nouveaux comptes Étudiant et Tuteur sont traités automatiquement.</p>
       {% endif %}
       <button class="button primary full">{{ 'Créer mon compte' if mode=='register' else 'Se connecter' }}</button>
     </form>
@@ -28,6 +28,14 @@
 {% endblock %}
 {% block scripts %}
 <script>
-(()=>{const claim=document.getElementById('claim-owner-toggle'),wrap=document.getElementById('owner-pin-wrap'),role=document.querySelector('[name="requested_role"]');function sync(){if(wrap)wrap.hidden=!claim?.checked;if(role&&claim?.checked)role.value='learner';if(role)role.disabled=!!claim?.checked;}claim?.addEventListener('change',sync);sync();})();
+(()=>{
+ const claim=document.getElementById('claim-owner-toggle'),wrap=document.getElementById('owner-pin-wrap'),role=document.querySelector('[name="requested_role"]');
+ function sync(){if(wrap)wrap.hidden=!claim?.checked;if(role&&claim?.checked)role.value='learner';if(role)role.disabled=!!claim?.checked;}claim?.addEventListener('change',sync);sync();
+ const form=document.querySelector('.auth-panel form');form?.addEventListener('submit',()=>{
+   const field=form.querySelector('[name="tab_nonce"]');let nonce='';
+   try{const bytes=new Uint8Array(36);crypto.getRandomValues(bytes);nonce=Array.from(bytes,x=>x.toString(16).padStart(2,'0')).join('');sessionStorage.setItem('cn-tab-session',nonce);}catch(_){nonce='';}
+   if(field)field.value=nonce;
+ });
+})();
 </script>
 {% endblock %}

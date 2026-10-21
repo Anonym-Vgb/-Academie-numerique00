@@ -23,10 +23,12 @@ self.addEventListener('notificationclick', event => {
   event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clients => {
     for (const client of clients) {
       if (new URL(client.url).origin === self.location.origin) {
-        if ('navigate' in client) client.navigate(target);
+        // Let the authenticated tab append its in-tab marker before navigation.
+        client.postMessage({ type: 'campus-navigate', url: target });
         return client.focus();
       }
     }
+    // A fresh window has no tab marker and correctly requires a new sign-in.
     return self.clients.openWindow(target);
   }));
 });

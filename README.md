@@ -1,4 +1,4 @@
-# Campus Numérique — version 1.5.0
+# Campus Numérique — version 1.5.1
 
 Campus Numérique est une plateforme académique Flask destinée aux élèves, aux tuteurs et au propriétaire du campus. Cette livraison prépare les fonctionnalités commerciales tout en laissant le **mode commercial désactivé par défaut**.
 

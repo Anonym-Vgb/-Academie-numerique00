@@ -18,6 +18,7 @@
         <a class="dashboard-text-link" href="{{ url_for('my_courses') }}">Gérer mes cours →</a>
       {% else %}
         <a class="button primary" href="{{ url_for('courses') }}">Explorer les cours <span>↗</span></a>
+        <a class="button secondary" href="{{ url_for('course_access') }}">Demander l’accès aux cours <span>↗</span></a>
         <a class="dashboard-text-link" href="{{ url_for('progression') }}">Voir ma progression →</a>
       {% endif %}
     </div>
@@ -51,6 +52,7 @@
 <section class="dashboard-section-head dashboard-section-head-pro"><div><span class="eyebrow">VUE D’ENSEMBLE</span><h2>Ton activité en un coup d’œil</h2><p class="muted">Une vue simple de tes apprentissages et de tes ressources.</p></div></section>
 <div class="stat-grid stat-grid-pro learner-stat-grid"><div class="stat-card"><span class="stat-icon stat-icon-blue">▤</span><span>Cours publiés</span><strong>{{ stats.courses }}</strong><small>Disponibles sur le campus</small></div><div class="stat-card"><span class="stat-icon stat-icon-mint">✓</span><span>Leçons terminées</span><strong>{{ stats.lessons }}</strong><small>Étapes de ton apprentissage</small></div><div class="stat-card"><span class="stat-icon stat-icon-violet">◷</span><span>Évaluations rendues</span><strong>{{ stats.attempts }}</strong><small>Travaux envoyés</small></div><div class="stat-card"><span class="stat-icon stat-icon-gold">◇</span><span>Jetons disponibles</span><strong>{{ stats.tokens }}</strong><small>Récompenses du campus</small></div></div>
 <section class="quick-access"><div class="section-heading"><div><span class="eyebrow">ACCÈS RAPIDE</span><h2>Où veux-tu aller ?</h2><p class="muted">Retrouve les outils les plus utiles sans chercher dans les menus.</p></div></div><div class="quick-grid quick-grid-pro">
+  <a href="{{ url_for('course_access') }}"><span class="quick-icon quick-blue">＋</span><span><b>Demander l’accès aux cours</b><small>Envoyer ou suivre une demande</small></span><i>↗</i></a>
   <a href="{{ url_for('courses') }}"><span class="quick-icon quick-blue">▤</span><span><b>Catalogue des cours</b><small>Parcourir les matières et les leçons</small></span><i>↗</i></a>
   <a href="{{ url_for('assignments') }}"><span class="quick-icon quick-mint">✓</span><span><b>Mes devoirs</b><small>Consulter les travaux à réaliser</small></span><i>↗</i></a>
   <a href="{{ url_for('my_results') }}"><span class="quick-icon quick-violet">◷</span><span><b>Mes résultats</b><small>Comprendre mes évaluations</small></span><i>↗</i></a>

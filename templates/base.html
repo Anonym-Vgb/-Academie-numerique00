@@ -10,7 +10,39 @@
   <link rel="manifest" href="{{ url_for('static', filename='manifest.webmanifest') }}">
   <meta name="description" content="Campus Numérique, la plateforme pour apprendre, pratiquer et progresser ensemble.">
   <title>{% block title %}Campus Numérique — Apprendre, pratiquer, progresser{% endblock %}</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=1.4.0">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=1.5.1">
+  {% if current_user and current_user.status=='approved' %}
+  <style>html.cn-tab-check body{visibility:hidden!important}</style>
+  <script>
+  document.documentElement.classList.add('cn-tab-check');
+  (async function(){
+    const expected={{ session.get('auth_tab_session','')|tojson }};
+    const loginBase={{ url_for('login',tab_required='1')|tojson }};
+    const login=loginBase+'&next='+encodeURIComponent(window.location.pathname+window.location.search+window.location.hash);
+    try{
+      if(!expected || sessionStorage.getItem('cn-tab-session')!==expected){window.location.replace(login);return;}
+      // sessionStorage may be cloned when a browser duplicates a tab. Use a per-document
+      // challenge to detect another live tab holding the same login marker.
+      if('BroadcastChannel' in window){
+        const channel=new BroadcastChannel('campus-numerique-auth-tab');
+        const instance=(window.crypto&&crypto.randomUUID)?crypto.randomUUID():String(Date.now())+'-'+String(Math.random());
+        let occupied=false;
+        channel.onmessage=function(event){
+          const message=event.data||{};
+          if(message.type==='probe'&&message.token===expected&&message.instance!==instance){
+            channel.postMessage({type:'occupied',token:expected,instance:instance,target:message.instance});
+          }else if(message.type==='occupied'&&message.token===expected&&message.target===instance){occupied=true;}
+        };
+        window.__cnAuthTabChannel=channel;
+        channel.postMessage({type:'probe',token:expected,instance:instance});
+        await new Promise(resolve=>setTimeout(resolve,180));
+        if(occupied){channel.close();delete window.__cnAuthTabChannel;window.location.replace(login);return;}
+      }
+      document.documentElement.classList.remove('cn-tab-check');
+    }catch(_){window.location.replace(login);}
+  })();
+  </script>
+  {% endif %}
 </head>
 <body class="{% if current_user and current_user.status=='approved' %}authenticated-layout{% endif %}">
 <a class="skip-link" href="#main-content">Aller au contenu principal</a>
@@ -38,6 +70,7 @@
       <a class="nav-home" href="{{ url_for('admin') if current_user.role in ['owner','admin'] else url_for('dashboard') }}">{{ 'Console de gestion' if current_user.role in ['owner','admin'] else 'Accueil' }}</a>
       {% if current_user.role not in ['owner','admin'] %}
       <details class="nav-group"><summary>Apprendre <span class="chevron">⌄</span></summary><div class="nav-menu">
+        {% if current_user.role=='learner' %}<a href="{{ url_for('course_access') }}"><span class="nav-menu-icon">＋</span><span><b>Demander l’accès aux cours</b><small>Envoyer ou suivre une demande</small></span></a>{% endif %}
         <a href="{{ url_for('courses') }}"><span class="nav-menu-icon">▤</span><span><b>Catalogue des cours</b><small>Parcourir les matières</small></span></a>
         <a href="{{ url_for('my_results') }}"><span class="nav-menu-icon">◷</span><span><b>Mes résultats</b><small>Notes et évaluations</small></span></a>
         <a href="{{ url_for('assignments') }}"><span class="nav-menu-icon">✓</span><span><b>Devoirs</b><small>Travaux à réaliser</small></span></a>
@@ -108,6 +141,7 @@
       {% if current_user.role not in ['owner','admin'] %}
       <span class="sidebar-section-label">APPRENDRE</span>
       <a class="sidebar-link {% if request.endpoint in ['courses','course_detail','lesson','my_courses'] %}active{% endif %}" href="{{ url_for('courses') }}"><span>▤</span><b>Cours</b></a>
+      {% if current_user.role=='learner' %}<a class="sidebar-link {% if request.endpoint=='course_access' %}active{% endif %}" href="{{ url_for('course_access') }}"><span>＋</span><b>Demander l’accès aux cours</b></a>{% endif %}
       <a class="sidebar-link {% if request.endpoint in ['my_results','quiz_results','attempt_result'] %}active{% endif %}" href="{{ url_for('my_results') }}"><span>◷</span><b>Mes résultats</b></a>
       <a class="sidebar-link {% if request.endpoint in ['assignments','assignment_submissions'] %}active{% endif %}" href="{{ url_for('assignments') }}"><span>✓</span><b>Devoirs</b></a>
       <a class="sidebar-link {% if request.endpoint=='progression' %}active{% endif %}" href="{{ url_for('progression') }}"><span>↗</span><b>Progression</b></a>
@@ -172,6 +206,45 @@
 <script>
 (function(){
  const root=document.documentElement,btn=document.getElementById('theme-toggle'),menu=document.getElementById('menu-toggle'),nav=document.getElementById('main-nav');
+ {% if current_user and current_user.status=='approved' %}
+ const activeTabToken={{ session.get('auth_tab_session','')|tojson }};
+ const tabLoginUrl={{ url_for('login',tab_required='1')|tojson }};
+ const baseFetch=window.fetch.bind(window);
+ window.fetch=function(input,init){
+   const opts=Object.assign({},init||{});
+   let target='';try{target=new URL(input instanceof Request?input.url:input,window.location.href).origin;}catch(_){}
+   if(target===window.location.origin){const headers=new Headers(opts.headers||(input instanceof Request?input.headers:undefined));headers.set('X-Tab-Session',activeTabToken);opts.headers=headers;}
+   return baseFetch(input,opts).then(response=>{
+     if(response.status===401){response.clone().json().then(data=>{if(data&&data.reauthenticate)window.location.replace(tabLoginUrl);}).catch(()=>{});}
+     return response;
+   });
+ };
+ function attachTabToken(anchor){
+   if(!anchor||!anchor.href||anchor.getAttribute('href')?.startsWith('#')||!activeTabToken)return;
+   if(anchor.hasAttribute('download')||(anchor.target&&anchor.target.toLowerCase()!=='_self'))return;
+   if((anchor.rel||'').split(/\s+/).includes('external'))return;
+   try{const u=new URL(anchor.href,window.location.href);if(u.origin!==window.location.origin||u.pathname.startsWith('/static/'))return;u.searchParams.set('tab_session',activeTabToken);anchor.href=u.pathname+u.search+u.hash;}catch(_){}
+ }
+ // Bind only ordinary same-tab clicks. Do not attach the current tab marker to
+ // Ctrl/Cmd-click, middle-click, context-menu links, downloads or target=_blank.
+ // A newly opened tab must authenticate independently instead of inheriting the marker.
+ document.addEventListener('click',event=>{
+   if(event.defaultPrevented||event.button!==0||event.ctrlKey||event.metaKey||event.shiftKey||event.altKey)return;
+   const anchor=event.target.closest&&event.target.closest('a[href]');
+   if(anchor)attachTabToken(anchor);
+ },true);
+ document.addEventListener('submit',event=>{
+   const form=event.target;if(!(form instanceof HTMLFormElement)||!activeTabToken)return;
+   if(form.target&&form.target.toLowerCase()!=='_self')return;
+   try{const action=new URL(form.action||window.location.href,window.location.href);if(action.origin!==window.location.origin)return;}catch(_){return;}
+   const isGet=String(form.method||'get').toLowerCase()==='get';const name=isGet?'tab_session':'_tab_session';
+   let field=form.querySelector('input[name="'+name+'"]');if(!field){field=document.createElement('input');field.type='hidden';field.name=name;form.append(field);}field.value=activeTabToken;
+ },true);
+ navigator.serviceWorker?.addEventListener('message',event=>{
+   const message=event.data;if(!message||message.type!=='campus-navigate'||typeof message.url!=='string')return;
+   try{const u=new URL(message.url,window.location.origin);if(u.origin!==window.location.origin)return;u.searchParams.set('tab_session',activeTabToken);window.location.assign(u.pathname+u.search+u.hash);}catch(_){}
+ });
+ {% endif %}
  window.vcToast=function(message,type='info',href=''){
    const region=document.getElementById('toast-region');if(!region)return;
    const item=document.createElement(href&&href.startsWith('/')&&!href.startsWith('//')?'a':'div');
@@ -185,7 +258,7 @@
  function label(){if(btn)btn.innerHTML=(root.dataset.theme==='dark'?'☀ <span>Mode jour</span>':'☾ <span>Mode nuit</span>')}label();
  btn?.addEventListener('click',()=>{const dark=root.dataset.theme!=='dark';if(dark)root.dataset.theme='dark';else delete root.dataset.theme;try{localStorage.setItem('vc-theme',dark?'dark':'light')}catch(e){}label()});
  menu?.addEventListener('click',()=>{const open=nav.classList.toggle('nav-open');menu.setAttribute('aria-expanded',String(open))});
- document.querySelector('[data-global-back]')?.addEventListener('click',()=>{try{const ref=document.referrer;if(ref&&new URL(ref).origin===window.location.origin){history.back();return}}catch(e){}window.location.href={{ (url_for('admin') if current_user and current_user.role in ['owner','admin'] else url_for('dashboard'))|tojson }};});
+ document.querySelector('[data-global-back]')?.addEventListener('click',()=>{try{const ref=document.referrer;if(ref&&new URL(ref).origin===window.location.origin){history.back();return}}catch(e){}const fallback={{ (url_for('admin') if current_user and current_user.role in ['owner','admin'] else url_for('dashboard'))|tojson }};try{const u=new URL(fallback,window.location.origin);if(typeof activeTabToken==='string'&&activeTabToken)u.searchParams.set('tab_session',activeTabToken);window.location.href=u.pathname+u.search+u.hash;}catch(_){window.location.href=fallback;}});
  // Remember the viewport for POST/redirect/GET workflows that stay on the same page.
  // AJAX chat forms call preventDefault and are intentionally excluded.
  document.addEventListener('submit',e=>{if(e.defaultPrevented)return;const form=e.target;if(!(form instanceof HTMLFormElement)||String(form.method).toLowerCase()!=='post')return;try{sessionStorage.setItem('vc-preserve-scroll',JSON.stringify({path:location.pathname,y:window.scrollY,at:Date.now()}))}catch(_){}},true);
@@ -193,7 +266,7 @@
  document.querySelectorAll('.flash-stack .flash').forEach((flash,index)=>{setTimeout(()=>{flash.classList.add('flash-fading');setTimeout(()=>flash.remove(),350)},5500+index*250)});
  document.addEventListener('click',e=>{if(!e.target.closest('.nav-group'))document.querySelectorAll('.nav-group[open]').forEach(d=>d.removeAttribute('open'))});
  {% if current_user and current_user.status=='approved' %}
- let lastNotice=null;async function refreshUnread(){try{const r=await fetch("{{ url_for('unread_counts') }}",{headers:{'Accept':'application/json'},cache:'no-store'});if(!r.ok)return;const d=await r.json();if(d.latest){if(lastNotice===null)lastNotice=Number(d.latest.id);else if(Number(d.latest.id)>lastNotice){const msg=[d.latest.title,d.latest.body].filter(Boolean).join(' — ');window.vcToast(msg||'Nouvelle activité sur Campus Numérique','info',d.latest.target_url||'');if(d.browser_enabled&&'Notification'in window&&Notification.permission==='granted'){try{const n=new Notification(d.latest.title,{body:d.latest.body||'Nouveau message sur Campus Numérique'});n.onclick=()=>{if(d.latest.target_url&&d.latest.target_url.startsWith('/')&&!d.latest.target_url.startsWith('//'))window.location.href=d.latest.target_url}}catch(_){}}lastNotice=Number(d.latest.id)}}for(const [ids,value] of [[['message-count','sidebar-chat-count'],d.messages],[['notification-count','header-notification-count','sidebar-notification-count'],d.notifications]]){ids.forEach(id=>document.querySelectorAll('#'+id).forEach(el=>{el.textContent=value>99?'99+':String(value);el.hidden=!value}))}}catch(e){}}
+ let lastNotice=null;async function refreshUnread(){try{const r=await fetch("{{ url_for('unread_counts') }}",{headers:{'Accept':'application/json'},cache:'no-store'});if(!r.ok)return;const d=await r.json();if(d.latest){if(lastNotice===null)lastNotice=Number(d.latest.id);else if(Number(d.latest.id)>lastNotice){const msg=[d.latest.title,d.latest.body].filter(Boolean).join(' — ');window.vcToast(msg||'Nouvelle activité sur Campus Numérique','info',d.latest.target_url||'');if(d.browser_enabled&&'Notification'in window&&Notification.permission==='granted'){try{const n=new Notification(d.latest.title,{body:d.latest.body||'Nouveau message sur Campus Numérique'});n.onclick=()=>{if(d.latest.target_url&&d.latest.target_url.startsWith('/')&&!d.latest.target_url.startsWith('//')){try{const u=new URL(d.latest.target_url,window.location.origin);if(u.origin!==window.location.origin)return;if(typeof activeTabToken==='string'&&activeTabToken)u.searchParams.set('tab_session',activeTabToken);window.location.href=u.pathname+u.search+u.hash}catch(_){}}}}catch(_){}}lastNotice=Number(d.latest.id)}}for(const [ids,value] of [[['message-count','sidebar-chat-count'],d.messages],[['notification-count','header-notification-count','sidebar-notification-count'],d.notifications]]){ids.forEach(id=>document.querySelectorAll('#'+id).forEach(el=>{el.textContent=value>99?'99+':String(value);el.hidden=!value}))}}catch(e){}}
  const presenceToken={{ csrf_token()|tojson }};
  document.querySelectorAll('[data-complete-onboarding]').forEach(link=>link.addEventListener('click',async event=>{event.preventDefault();try{await fetch("{{ url_for('onboarding_complete') }}",{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json','X-CSRFToken':presenceToken},body:JSON.stringify({_csrf:presenceToken}),keepalive:true});}catch(_){}window.location.href=link.href;}));
  async function sendPresence(){try{const body=new URLSearchParams({_csrf:presenceToken,current_path:window.location.pathname});await fetch("{{ url_for('presence_heartbeat') }}",{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8','Accept':'application/json','X-CSRFToken':presenceToken},body:body.toString(),cache:'no-store',keepalive:true})}catch(e){}}

@@ -82,10 +82,10 @@ class CampusSmokeTests(unittest.TestCase):
         with patch.object(campus, 'OWNER_REGISTRATION_PIN', ''):
             html=self.client.get('/register').get_data(as_text=True)
             self.assertIn('Créer le compte propriétaire du campus',html)
-            self.assertIn('VAGABOND_OWNER_REGISTRATION_PIN',html)
+            self.assertNotIn('VAGABOND_OWNER_REGISTRATION_PIN',html)
             token=self.csrf(path='/register')
             response=self.client.post('/register',data={'_csrf':token,'username':'owner_unconfigured','display_name':'Propriétaire','password':'motdepasse-solide-123','requested_role':'learner','claim_owner':'1','owner_pin':'anything'},follow_redirects=True)
-            self.assertIn('création du propriétaire est désactivée',response.get_data(as_text=True).lower())
+            self.assertIn('création du propriétaire est temporairement indisponible',response.get_data(as_text=True).lower())
             with campus.app.app_context():
                 self.assertEqual(campus.get_db().execute("SELECT COUNT(*) FROM users WHERE role='owner'").fetchone()[0],0)
 
@@ -377,6 +377,57 @@ class CampusSmokeTests(unittest.TestCase):
         users=next(item for item in data['actions'] if item['key']=='users')
         self.assertEqual(users['count'],1)
         self.assertTrue(users['url'].startswith('/admin#inscriptions'))
+
+    def test_owner_action_queue_includes_pending_course_access_requests(self):
+        self.register('owner_test','Propriétaire Test',owner=True)
+        with campus.app.app_context():
+            c=campus.get_db()
+            student=c.execute("INSERT INTO users(username,display_name,password_hash,requested_role,role,status,created_at,approved_at) VALUES(?,?,?,?,?,?,?,?)",
+                ('access_student','Étudiant test',campus.generate_password_hash('motdepasse-solide-123'),'learner','learner','approved',campus.now(),campus.now())).lastrowid
+            c.execute("INSERT INTO course_access_requests(student_id,requested_count,created_at) VALUES(?,?,?)",(student,4,campus.now()))
+            c.commit()
+        response=self.client.get('/api/admin/action-queue')
+        self.assertEqual(response.status_code,200)
+        data=response.get_json()
+        item=next(item for item in data['actions'] if item['key']=='access_requests')
+        self.assertEqual(item['count'],1)
+        self.assertIn('#acces-cours',item['url'])
+        self.assertIn('access_requests', (Path(campus.BASE)/'templates'/'admin.html').read_text(encoding='utf-8'))
+
+
+    def test_same_tab_post_redirect_keeps_the_tab_marker(self):
+        self.register('owner_test','Propriétaire Test',owner=True)
+        response=self.client.get('/dashboard',follow_redirects=False)
+        self.assertEqual(response.status_code,302)
+        location=response.headers.get('Location','')
+        self.assertIn('/admin',location)
+        self.assertRegex(location,r'tab_session=[A-Za-z0-9_-]{32,120}')
+
+    def test_course_access_request_notifies_student_owner_and_monitoring(self):
+        self.register('owner_test','Propriétaire Test',owner=True)
+        with campus.app.app_context():
+            c=campus.get_db()
+            student_id=c.execute("INSERT INTO users(username,display_name,password_hash,requested_role,role,status,created_at,approved_at) VALUES(?,?,?,?,?,?,?,?)",
+                ('bot_student','Étudiant Bot',campus.generate_password_hash('motdepasse-solide-123'),'learner','learner','approved',campus.now(),campus.now())).lastrowid
+            c.commit()
+        student_client=campus.app.test_client()
+        login_csrf=self.csrf(client=student_client,path='/login')
+        student_client.post('/login',data={'_csrf':login_csrf,'username':'bot_student','password':'motdepasse-solide-123'},follow_redirects=True)
+        form_csrf=self.csrf(client=student_client,path='/course-access')
+        response=student_client.post('/course-access',data={'_csrf':form_csrf,'requested_count':'4'},follow_redirects=True)
+        self.assertEqual(response.status_code,200)
+        with campus.app.app_context():
+            c=campus.get_db()
+            request_row=c.execute("SELECT id FROM course_access_requests WHERE student_id=? AND status='pending'",(student_id,)).fetchone()
+            self.assertIsNotNone(request_row)
+            student_notifications=c.execute("SELECT title,body FROM notifications WHERE user_id=? AND event_key=?",(student_id,f'course-access-submitted:{request_row["id"]}')).fetchall()
+            owner_id=c.execute("SELECT id FROM users WHERE role='owner'").fetchone()['id']
+            owner_notifications=c.execute("SELECT title,body FROM notifications WHERE user_id=? AND event_key=?",(owner_id,f'course-access:{request_row["id"]}')).fetchall()
+            self.assertTrue(any('Bot Campus' in r['title'] for r in student_notifications))
+            self.assertTrue(any('Bot Campus' in r['title'] for r in owner_notifications))
+        monitoring=self.client.get('/api/admin/monitoring')
+        self.assertEqual(monitoring.status_code,200)
+        self.assertGreaterEqual(monitoring.get_json()['stats']['pending_access_requests'],1)
 
     def test_general_announcement_broadcasts_a_notification_to_approved_members(self):
         self.register('owner_test','Propriétaire Test',owner=True)
