@@ -96,6 +96,54 @@ class CampusSmokeTests(unittest.TestCase):
         # Registration is approved by the admission bot but does not create a login session.
         self.assertEqual(self.client.get('/courses').status_code,302)
 
+    def test_shared_media_urls_carry_tab_marker_and_download_mode(self):
+        marker='t' * 48
+        with campus.app.test_request_context('/community'):
+            campus.session['auth_tab_session']=marker
+            preview=campus.shared_media_url(41)
+            download=campus.shared_media_url(41, download=True)
+            session_preview=campus.tutor_session_media_url(17)
+            session_download=campus.tutor_session_media_url(17, download=True)
+        self.assertIn('/shared-media/41?', preview)
+        self.assertIn('tab_session='+marker, preview)
+        self.assertNotIn('download=1', preview)
+        self.assertIn('tab_session='+marker, download)
+        self.assertIn('download=1', download)
+        self.assertIn('/tutor-session-media/17?', session_preview)
+        self.assertIn('tab_session='+marker, session_preview)
+        self.assertIn('tab_session='+marker, session_download)
+        self.assertIn('download=1', session_download)
+
+    def test_community_media_can_be_previewed_and_downloaded_by_owner(self):
+        self.register('owner_test','Propriétaire Test',owner=True)
+        token=self.csrf(path='/community')
+        fake_mp4=b'\x00\x00\x00\x18ftypisomfake-test-media'
+        response=self.client.post('/community/send', data={
+            '_csrf':token, 'message':'Vidéo de test',
+            'attachment':(io.BytesIO(fake_mp4),'campus-test.mp4')
+        }, content_type='multipart/form-data', follow_redirects=True)
+        self.assertEqual(response.status_code,200)
+        with campus.app.app_context():
+            row=campus.get_db().execute("SELECT id,stored_name FROM shared_media_assets WHERE original_name='campus-test.mp4' ORDER BY id DESC LIMIT 1").fetchone()
+            self.assertIsNotNone(row)
+            asset_id=row['id']
+            stored_path=campus.UPLOADS/row['stored_name']
+        try:
+            inline=self.client.get(f'/shared-media/{asset_id}')
+            self.assertEqual(inline.status_code,200)
+            self.assertIn('video/mp4',inline.headers.get('Content-Type',''))
+            self.assertTrue(inline.headers.get('Content-Disposition','').lower().startswith('inline'))
+            download=self.client.get(f'/shared-media/{asset_id}?download=1')
+            self.assertEqual(download.status_code,200)
+            self.assertTrue(download.headers.get('Content-Disposition','').lower().startswith('attachment'))
+            review=self.client.get('/owner/media-review')
+            review_html=review.get_data(as_text=True)
+            self.assertIn('playsinline',review_html)
+            self.assertIn('Télécharger l’original',review_html)
+            self.assertIn('Ouvrir le média',review_html)
+        finally:
+            stored_path.unlink(missing_ok=True)
+
     def test_registration_never_auto_assigns_owner(self):
         response=self.register('first_student','Premier étudiant')
         self.assertEqual(response.status_code,200)

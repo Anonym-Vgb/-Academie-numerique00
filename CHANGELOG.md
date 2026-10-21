@@ -1,3 +1,13 @@
+## Correctif cumulatif — aperçu et téléchargement des médias (2026-10-21)
+
+- Cause identifiée : le contrôle d’authentification impose `tab_session` sur les routes protégées, mais les URL d’images/vidéos dans les chats n’incluaient pas ce marqueur. Le navigateur recevait donc une redirection vers la connexion au lieu des octets du média, ce qui empêchait l’aperçu avant certification comme la lecture après certification.
+- Ajout d’assistants d’URL pour les médias du chat et des séances de tutorat. Les aperçus, images, vidéos, ouvertures dans un nouvel onglet et liens de téléchargement transmettent désormais le marqueur de l’onglet authentifié.
+- Ajout d’un mode `download=1` aux routes médias protégées. Le mode normal envoie le fichier en lecture intégrée avec prise en charge des requêtes conditionnelles/ranges ; le mode téléchargement renvoie `Content-Disposition: attachment` avec le nom original.
+- Ajout de commandes visibles « Ouvrir le média » et « Télécharger l’original » dans la file de certification du propriétaire, et « Télécharger le média » dans le chat général, les messages privés, les groupes, les espaces de travail et les salons de séance.
+- Le lecteur de prévisualisation de la file du propriétaire affiche des contrôles natifs et prend en charge la lecture intégrée sur navigateur mobile ; les boutons d’ouverture/téléchargement restent disponibles si le codec vidéo n’est pas pris en charge.
+- Ajout de tests d’intégration pour vérifier les URL marquées par onglet, le chargement inline, le téléchargement et les commandes de la page de certification.
+- Vérifications effectuées : compilation Python réussie ; 86 gabarits Jinja analysés sans erreur ; syntaxe JavaScript des quatre blocs inline concernés vérifiée avec Node.js ; 11 tests hors ligne du connecteur PostgreSQL réussis. Les tests d’intégration Flask n’ont pas pu être exécutés ici, car Flask n’est pas installé dans l’environnement de préparation.
+
 ## Correctif Bot Campus — certification des médias et paramètres propriétaire (2026-10-21)
 
 - Ajout d’un accès direct « Certifier les médias » et « Paramètres Bot » depuis le chat général, la console et la navigation du propriétaire.

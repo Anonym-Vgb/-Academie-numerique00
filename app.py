@@ -867,6 +867,22 @@ def csrf_token():
     if '_csrf' not in session: session['_csrf'] = secrets.token_urlsafe(32)
     return session['_csrf']
 
+
+def shared_media_url(asset_id, download=False):
+    """Build a protected media URL that carries this tab's auth marker."""
+    values = {'asset_id': int(asset_id), 'tab_session': session.get('auth_tab_session', '')}
+    if download:
+        values['download'] = '1'
+    return url_for('chat_media_view', **values)
+
+
+def tutor_session_media_url(media_id, download=False):
+    """Build a protected tutor-session media URL for the current authenticated tab."""
+    values = {'media_id': int(media_id), 'tab_session': session.get('auth_tab_session', '')}
+    if download:
+        values['download'] = '1'
+    return url_for('tutor_session_media_view', **values)
+
 def _valid_tab_token(value):
     return isinstance(value, str) and 32 <= len(value) <= 120 and bool(re.fullmatch(r'[A-Za-z0-9_-]+', value))
 
@@ -952,6 +968,8 @@ def activate_login_session(user_id, tab_token=None):
     return sid
 
 app.jinja_env.globals['csrf_token'] = csrf_token
+app.jinja_env.globals['shared_media_url'] = shared_media_url
+app.jinja_env.globals['tutor_session_media_url'] = tutor_session_media_url
 app.jinja_env.filters['fromjson'] = lambda value: __import__('json').loads(value)
 app.jinja_env.globals['roles'] = ROLES
 app.jinja_env.globals['admin_permission_labels'] = ADMIN_PERMISSION_LABELS
@@ -3339,8 +3357,13 @@ def chat_media_view(asset_id):
     if not allowed or (asset['status']=='rejected' and role!='owner' and asset['uploader_id']!=uid): abort(404)
     path=UPLOADS/asset['stored_name']
     if not path.is_file(): abort(404)
-    response=send_file(path,as_attachment=False,download_name=asset['original_name'],mimetype=asset['mime_type'],conditional=True)
-    response.headers['X-Content-Type-Options']='nosniff'; response.headers['Cache-Control']='private, no-store'
+    # Browser media requests (img/video) must include tab_session; this route is protected
+    # by the global per-tab guard. download=1 switches from inline preview to attachment.
+    as_download = request.args.get('download') == '1'
+    response=send_file(path,as_attachment=as_download,download_name=asset['original_name'],mimetype=asset['mime_type'],conditional=True, max_age=0)
+    response.headers['X-Content-Type-Options']='nosniff'
+    response.headers['Cache-Control']='private, no-store, max-age=0'
+    response.headers.setdefault('Accept-Ranges','bytes')
     return response
 
 @app.route('/owner/bot-settings', methods=['GET','POST'])
@@ -5401,7 +5424,7 @@ def tutor_session_messages_api(session_id):
         if item['attachment_id'] and item['attachment_status']=='rejected' and g.user['role']!='owner' and item['attachment_uploader_id']!=g.user['id']:
             item['attachment_id']=None; item['attachment_name']='Média masqué après contrôle.'
         elif item['attachment_id']:
-            item['attachment_url']=url_for('tutor_session_media_view',media_id=item['attachment_id'])
+            item['attachment_url']=url_for('tutor_session_media_view',media_id=item['attachment_id'],tab_session=session.get('auth_tab_session',''))
         items.append(item)
     return jsonify({'ok':True,'closed':False,'messages':items,'next_id':max([after]+[item['id'] for item in items])})
 
@@ -5473,8 +5496,11 @@ def tutor_session_media_view(media_id):
     if not allowed or (row['status']=='rejected' and g.user['role']!='owner' and row['uploader_id']!=g.user['id']): abort(404)
     path=UPLOADS/row['stored_name']
     if not path.is_file(): abort(404)
-    response=send_file(path,as_attachment=False,download_name=row['original_name'],mimetype=row['mime_type'],conditional=True)
-    response.headers['X-Content-Type-Options']='nosniff'; response.headers['Cache-Control']='private, no-store'
+    as_download = request.args.get('download') == '1'
+    response=send_file(path,as_attachment=as_download,download_name=row['original_name'],mimetype=row['mime_type'],conditional=True, max_age=0)
+    response.headers['X-Content-Type-Options']='nosniff'
+    response.headers['Cache-Control']='private, no-store, max-age=0'
+    response.headers.setdefault('Accept-Ranges','bytes')
     return response
 
 @app.route('/tutor-sessions/<int:session_id>/journal.csv')
