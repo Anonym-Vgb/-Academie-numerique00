@@ -34,5 +34,11 @@ class LiveTopicClassificationTests(unittest.TestCase):
         self.assertIsNone(_live_topic_for_statement(""))
 
 
+    def test_trusted_tutor_changes_emit_account_topic(self):
+        self.assertEqual(_live_topic_for_statement('INSERT INTO trusted_tutors(tutor_id, active) VALUES(?, ?)'), 'accounts')
+        self.assertEqual(_live_topic_for_statement('UPDATE trusted_tutors SET active=0 WHERE tutor_id=?'), 'accounts')
+
+
 if __name__ == "__main__":
     unittest.main()
+

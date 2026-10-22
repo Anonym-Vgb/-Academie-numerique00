@@ -748,6 +748,13 @@ def init_db():
       recovery_display_once TEXT NOT NULL DEFAULT '',
       mfa_failed_attempts INTEGER NOT NULL DEFAULT 0, mfa_blocked_until REAL NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS trusted_tutors(
+      tutor_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      trusted_by INTEGER NOT NULL REFERENCES users(id),
+      reason TEXT NOT NULL DEFAULT '',
+      active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
+      created_at TEXT NOT NULL, revoked_at TEXT NOT NULL DEFAULT '');
+    CREATE INDEX IF NOT EXISTS idx_trusted_tutors_active ON trusted_tutors(active,created_at DESC);
     """)
     # Enforce case-insensitive usernames on PostgreSQL too (registration normalizes to lowercase).
     conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_casefold ON users(LOWER(username))')
@@ -1705,16 +1712,10 @@ def enforce_owner_mfa_and_maintenance():
         except Exception:
             enabled = False
         verified_at = session.get('owner_mfa_verified_at')
-        # Until the owner configures MFA, the only privileged screens available are
-        # the control-center landing page and the MFA setup itself. This makes MFA
-        # a prerequisite for all other owner/admin routes, not just selected forms.
-        if not enabled:
-            if endpoint == 'dashboard':
-                return redirect(url_for('owner_control_center'))
-            if endpoint not in {'owner_control_center', 'owner_security'}:
-                flash('Active la double authentification avant d’accéder aux opérations privilégiées du propriétaire.', 'warning')
-                return redirect(url_for('owner_security', required='1'))
-        else:
+        # MFA is optional. When disabled, the owner keeps full access to the
+        # control plane; enabling it adds login verification and step-up checks.
+        # Do not silently force MFA on existing deployments whose owner has not opted in.
+        if enabled:
             if not verified_at:
                 target = request.full_path if request.full_path else request.path
                 return redirect(url_for('owner_mfa_reverify', next=target))
@@ -1727,6 +1728,7 @@ def enforce_owner_mfa_and_maintenance():
                 'owner_commerce_tracking', 'owner_governance', 'owner_advanced_console',
                 'owner_system_control', 'owner_security', 'owner_reset_campus',
                 'owner_live_surveillance', 'owner_tutor_documents', 'owner_complaints',
+                'owner_trusted_tutors',
             }
             requires_fresh_mfa = request.method not in {'GET', 'HEAD', 'OPTIONS'} or endpoint in sensitive_owner_gets
             if verification_age > 10 * 60 and requires_fresh_mfa:
@@ -1874,6 +1876,15 @@ def owner_security_row(c, user_id, create=False):
 def owner_security_is_enabled(c, user_id):
     row = c.execute('SELECT enabled FROM owner_security_settings WHERE user_id=?', (int(user_id),)).fetchone()
     return bool(row and int(row['enabled'] or 0) == 1)
+
+
+def is_trusted_tutor(c, user_id):
+    """Only approved teacher accounts with an approved tutor profile receive the course-review exemption."""
+    return bool(c.execute("""SELECT 1 FROM trusted_tutors tt
+        JOIN users u ON u.id=tt.tutor_id
+        JOIN tutor_profiles p ON p.user_id=u.id
+        WHERE tt.tutor_id=? AND tt.active=1 AND u.role='teacher'
+          AND u.status='approved' AND p.status='approved'""", (int(user_id),)).fetchone())
 
 
 def _consume_owner_recovery(c, user_id, supplied_code):
@@ -2784,6 +2795,7 @@ def owner_step_up_required(fn):
                     'owner_resolve_tutor_session': url_for('owner_commerce') + '#sessions',
                     'owner_system_control': url_for('owner_system_control'),
                     'owner_security': url_for('owner_security'),
+                    'owner_trusted_tutors': url_for('owner_trusted_tutors'),
                 }
                 target = return_targets.get(request.endpoint, url_for('owner_control_center'))
                 return redirect(url_for('owner_mfa_reverify', next=target, repeat='1'))
@@ -3312,7 +3324,7 @@ def course_detail(course_id):
     lessons=c.execute("SELECT * FROM lessons WHERE course_id=? AND status='published' ORDER BY position,id",(course_id,)).fetchall() if accessible else []
     quizzes=c.execute("SELECT * FROM quizzes WHERE course_id=? AND status='published' ORDER BY id",(course_id,)).fetchall() if accessible else []
     resources=c.execute('SELECT r.*,a.status AS asset_status,a.certification_label AS asset_certification_label,a.mime_type AS asset_mime FROM resources r LEFT JOIN shared_media_assets a ON a.id=r.asset_id WHERE r.course_id=? ORDER BY r.created_at DESC',(course_id,)).fetchall() if accessible else []
-    preview_video=c.execute("SELECT * FROM shared_media_assets WHERE id=? AND context_type='course_video' AND status<>'rejected'",(course['preview_video_asset_id'],)).fetchone() if course['preview_video_asset_id'] else None
+    preview_video=c.execute("SELECT * FROM shared_media_assets WHERE id=? AND context_type='course_video' AND context_id=? AND status<>'rejected'",(course['preview_video_asset_id'], course_id)).fetchone() if course['preview_video_asset_id'] else None
     preview_lessons=c.execute("SELECT title,objectives FROM lessons WHERE course_id=? AND status='published' ORDER BY position,id LIMIT 12",(course_id,)).fetchall()
     preview_resources=c.execute("SELECT r.original_name,r.description,a.status AS asset_status,a.certification_label AS asset_certification_label FROM resources r LEFT JOIN shared_media_assets a ON a.id=r.asset_id WHERE r.course_id=? ORDER BY r.id DESC LIMIT 20",(course_id,)).fetchall()
     return render_template('course_detail.html',course=course,lessons=lessons,quizzes=quizzes,resources=resources,accessible=accessible,can_manage=can_manage_course(course),commercial_listing=listing,commercial_enabled=setting_int('commercial_mode',0)==1,preview_video=preview_video,preview_lessons=preview_lessons,preview_resources=preview_resources)
@@ -3379,13 +3391,37 @@ def edit_course(course_id):
     if request.method=='POST':
         action=request.form.get('action','save')
         if action=='submit':
-            current_video=c.execute("SELECT id,status,stored_name FROM shared_media_assets WHERE id=? AND context_type='course_video'",(course['preview_video_asset_id'],)).fetchone() if course['preview_video_asset_id'] else None
+            current_video=c.execute("SELECT id,status,stored_name FROM shared_media_assets WHERE id=? AND context_type='course_video' AND context_id=?",(course['preview_video_asset_id'], course_id)).fetchone() if course['preview_video_asset_id'] else None
             if not current_video or current_video['status']=='rejected' or not (UPLOADS/current_video['stored_name']).is_file():
                 flash('Une vidéo de présentation MP4/WebM/OGV doit être téléversée avant la soumission. L’étudiant pourra la visionner avant de payer.','danger')
             elif not c.execute('SELECT 1 FROM lessons WHERE course_id=?',(course_id,)).fetchone(): flash('Ajoute au moins une leçon avant de soumettre le cours.', 'danger')
             elif course['status']=='pending_review': flash('Ce cours est déjà en attente de validation ; aucune nouvelle dépense de jetons n’est nécessaire.', 'info')
             elif course['status']=='published': flash('Ce cours est déjà publié. Enregistre une modification avant de le soumettre à nouveau.', 'info')
             else:
+                trusted_tutor = bool(g.user['role'] == 'teacher' and is_trusted_tutor(c, int(g.user['id'])))
+                trusted_asset_ids = set()
+                if trusted_tutor:
+                    # Trust skips the ordinary human course-review queue only. It does not
+                    # bypass file-existence checks, rejected-media blocks, the submission fee,
+                    # account/profile approval, or financial/security controls.
+                    trusted_asset_ids.add(int(current_video['id']))
+                    for item in c.execute('SELECT asset_id FROM resources WHERE course_id=? AND asset_id IS NOT NULL', (course_id,)).fetchall():
+                        trusted_asset_ids.add(int(item['asset_id']))
+                    for item in c.execute("SELECT id FROM shared_media_assets WHERE context_type='course_resource' AND context_id IN (SELECT id FROM resources WHERE course_id=?)", (course_id,)).fetchall():
+                        trusted_asset_ids.add(int(item['id']))
+                    invalid_reason = ''
+                    for asset_id in trusted_asset_ids:
+                        attached = c.execute('SELECT id,original_name,stored_name,status FROM shared_media_assets WHERE id=?', (asset_id,)).fetchone()
+                        if not attached or attached['status'] == 'rejected':
+                            invalid_reason = 'Un média du cours est refusé ou introuvable. Corrige les médias avant de publier.'
+                            break
+                        if not (UPLOADS / attached['stored_name']).is_file():
+                            invalid_reason = f'Le fichier « {attached["original_name"]} » est absent du stockage. Le cours ne peut pas être publié.'
+                            break
+                    if invalid_reason:
+                        flash(invalid_reason, 'danger')
+                        return redirect(url_for('edit_course', course_id=course_id))
+
                 setting=c.execute("SELECT value FROM app_settings WHERE key='course_submission_cost'").fetchone()
                 submission_cost=max(0,int(setting['value'])) if setting else 10
                 balance=c.execute('SELECT token_balance FROM users WHERE id=?',(g.user['id'],)).fetchone()['token_balance']
@@ -3393,17 +3429,37 @@ def edit_course(course_id):
                     flash(f'Il faut {submission_cost} jetons pour soumettre ce cours. Ton solde est de {balance}. Demande une attribution de jetons au propriétaire.', 'warning')
                     return redirect(url_for('token_requests'))
                 if g.user['role'] not in ('owner','admin') and submission_cost:
-                    if submission_cost>0:
-                        restriction=wallet_restriction(c,g.user['id'])
-                        if restriction:
-                            c.rollback(); flash(restriction,'danger'); return redirect(url_for('wallet'))
+                    restriction=wallet_restriction(c,g.user['id'])
+                    if restriction:
+                        c.rollback(); flash(restriction,'danger'); return redirect(url_for('wallet'))
                     c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=?',(submission_cost,g.user['id']))
                     c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',
                         (g.user['id'],-submission_cost,'course_submission_fee_'+secrets.token_hex(4),'course',course_id,now()))
-                c.execute("UPDATE courses SET status='pending_review',updated_at=? WHERE id=? AND status<>'published'",(now(),course_id))
-                notify_owner_action(c,f'approval-course:{course_id}:{int(time.time())}','Cours à valider',f"{course['title']} a été soumis pour examen.",url_for('admin')+'#soumissions')
-                log_action('course_submitted_for_review','course',course_id,f"{course['title']} ; coût={submission_cost}"); c.commit()
-                flash(f'Cours soumis pour validation. Coût de soumission : {submission_cost} jetons.' if submission_cost else 'Cours soumis pour validation.', 'success')
+
+                stamp = now()
+                if trusted_tutor:
+                    for asset_id in trusted_asset_ids:
+                        c.execute("UPDATE shared_media_assets SET status='certified',certification_label='Tuteur de confiance · contrôle technique réussi',review_note='Publication automatique sous statut de confiance; fichier présent et non refusé.',reviewed_by=NULL,reviewed_at=? WHERE id=?", (stamp, asset_id))
+                    c.execute("UPDATE courses SET status='published',published_at=?,reviewed_by=NULL,reviewed_at=?,updated_at=? WHERE id=? AND status<>'published'",
+                              (stamp, stamp, stamp, course_id))
+                    create_notification(c, int(g.user['id']), 'trusted_course_published', 'Cours publié',
+                        f'Le cours « {course["title"]} » a été publié automatiquement grâce à ton statut de tuteur de confiance. Les contrôles financiers, les droits d’accès et les règles de sécurité restent en vigueur.',
+                        url_for('my_courses'), f'trusted-course-published:{course_id}:{stamp}')
+                    owner_account = c.execute("SELECT id FROM users WHERE role='owner' AND status='approved' ORDER BY id LIMIT 1").fetchone()
+                    if owner_account:
+                        create_notification(c, int(owner_account['id']), 'trusted_tutor_publication', 'Publication automatique d’un cours',
+                            f"Le tuteur {g.user['display_name']} a publié automatiquement « {course['title']} » sous le statut de confiance. Les contrôles de fichiers et le frais de soumission ont été appliqués.",
+                            url_for('course_detail', course_id=course_id), f'trusted-course-owner:{course_id}:{stamp}')
+                    log_action('trusted_tutor_course_auto_published', 'course', course_id,
+                               f"{course['title']} ; tuteur={g.user['id']} ; coût={submission_cost} ; médias={len(trusted_asset_ids)}")
+                    c.commit()
+                    flash(f'Cours publié automatiquement en tant que tuteur de confiance. Coût de soumission conservé : {submission_cost} jetons.' if submission_cost else 'Cours publié automatiquement en tant que tuteur de confiance.', 'success')
+                else:
+                    c.execute("UPDATE courses SET status='pending_review',updated_at=? WHERE id=? AND status<>'published'",(stamp,course_id))
+                    notify_owner_action(c,f'approval-course:{course_id}:{int(time.time())}','Cours à valider',f"{course['title']} a été soumis pour examen.",url_for('admin')+'#soumissions')
+                    log_action('course_submitted_for_review','course',course_id,f"{course['title']} ; coût={submission_cost}")
+                    c.commit()
+                    flash(f'Cours soumis pour validation. Coût de soumission : {submission_cost} jetons.' if submission_cost else 'Cours soumis pour validation.', 'success')
                 return redirect(url_for('my_courses'))
         else:
             title=request.form.get('title','').strip()[:140]; subject=request.form.get('subject','').strip()[:80]; level=request.form.get('level','').strip()[:80]
@@ -7075,6 +7131,71 @@ def owner_security():
                            remaining_recovery=remaining_recovery)
 
 
+@app.route('/owner/trusted-tutors', methods=['GET', 'POST'])
+@roles_required('owner')
+@owner_step_up_required
+def owner_trusted_tutors():
+    """Manage explicitly trusted tutors; trust bypasses ordinary course review only."""
+    c = get_db()
+    if request.method == 'POST':
+        action = (request.form.get('action') or '').strip()
+        try:
+            tutor_id = int(request.form.get('tutor_id', '0'))
+        except (TypeError, ValueError):
+            abort(400)
+        if action not in {'trust', 'revoke'}:
+            abort(400)
+        tutor = c.execute("""SELECT u.id,u.username,u.display_name,u.role,u.status,p.status AS profile_status
+            FROM users u LEFT JOIN tutor_profiles p ON p.user_id=u.id WHERE u.id=?""", (tutor_id,)).fetchone()
+        if not tutor:
+            abort(404)
+        if action == 'trust' and (tutor['role'] != 'teacher' or tutor['status'] != 'approved' or tutor['profile_status'] != 'approved'):
+            flash('Seuls les comptes tuteur approuvés avec un profil tuteur lui aussi approuvé peuvent être déclarés de confiance.', 'warning')
+            return redirect(url_for('owner_trusted_tutors'))
+        stamp = now()
+        if action == 'trust':
+            reason = request.form.get('reason', '').strip()[:500]
+            if len(reason) < 5:
+                flash('Indique un motif précis (au moins 5 caractères) pour garder une trace de cette décision.', 'warning')
+                return redirect(url_for('owner_trusted_tutors'))
+            c.execute("""INSERT INTO trusted_tutors(tutor_id,trusted_by,reason,active,created_at,revoked_at)
+                VALUES(?,?,?,1,?,'') ON CONFLICT(tutor_id) DO UPDATE SET
+                trusted_by=excluded.trusted_by,reason=excluded.reason,active=1,created_at=excluded.created_at,revoked_at=''""",
+                (tutor_id, int(g.user['id']), reason, stamp))
+            log_action('trusted_tutor_added', 'user', tutor_id, 'Exemption de revue manuelle des cours accordée; motif=' + reason)
+            create_notification(c, tutor_id, 'trusted_tutor_status', 'Statut de tuteur de confiance',
+                'Le propriétaire t’a accordé le statut de tuteur de confiance. Tes cours peuvent être publiés automatiquement après les contrôles techniques de base. Les règles financières et de sécurité restent actives.',
+                url_for('my_courses'), f'trusted-tutor:{tutor_id}:active:{stamp}')
+            c.commit()
+            flash('Tuteur déclaré de confiance. Seule la revue manuelle ordinaire des cours est exemptée ; les contrôles techniques, financiers, de compte et de sécurité restent actifs.', 'success')
+        elif action == 'revoke':
+            active_trust = c.execute('SELECT tutor_id FROM trusted_tutors WHERE tutor_id=? AND active=1', (tutor_id,)).fetchone()
+            if not active_trust:
+                flash('Ce tuteur n’a pas de statut de confiance actif.', 'info')
+                return redirect(url_for('owner_trusted_tutors'))
+            c.execute("UPDATE trusted_tutors SET active=0,revoked_at=? WHERE tutor_id=? AND active=1", (stamp, tutor_id))
+            log_action('trusted_tutor_revoked', 'user', tutor_id, 'Statut de confiance révoqué')
+            create_notification(c, tutor_id, 'trusted_tutor_status', 'Statut de tuteur de confiance modifié',
+                'Le propriétaire a retiré ton statut de tuteur de confiance. Les prochaines soumissions de cours repassent en revue manuelle.',
+                url_for('my_courses'), f'trusted-tutor:{tutor_id}:revoked:{stamp}')
+            c.commit()
+            flash('Statut de confiance révoqué. Les prochaines soumissions seront examinées manuellement.', 'success')
+        else:
+            abort(400)
+        return redirect(url_for('owner_trusted_tutors'))
+
+    trusted = c.execute("""SELECT tt.*,u.username,u.display_name,u.status AS user_status,p.status AS profile_status
+        FROM trusted_tutors tt JOIN users u ON u.id=tt.tutor_id
+        LEFT JOIN tutor_profiles p ON p.user_id=u.id
+        WHERE tt.active=1 ORDER BY tt.created_at DESC""").fetchall()
+    eligible = c.execute("""SELECT u.id,u.username,u.display_name,p.headline,p.subjects,p.status AS profile_status
+        FROM users u JOIN tutor_profiles p ON p.user_id=u.id
+        WHERE u.role='teacher' AND u.status='approved' AND p.status='approved'
+        AND NOT EXISTS (SELECT 1 FROM trusted_tutors tt WHERE tt.tutor_id=u.id AND tt.active=1)
+        ORDER BY u.display_name COLLATE NOCASE LIMIT 500""").fetchall()
+    return render_template('owner_trusted_tutors.html', trusted=trusted, eligible=eligible)
+
+
 @app.route('/owner/operations')
 @roles_required('owner')
 def owner_operations():
@@ -7116,7 +7237,7 @@ def owner_operations():
     if not os.environ.get('VAGABOND_SECRET_KEY', '').strip():
         warnings.append(('Secret de déploiement', 'VAGABOND_SECRET_KEY n’est pas explicitement définie dans les secrets Render. Configure une clé longue et stable : elle protège les sessions, le chiffrement de la clé MFA et les condensats des codes de secours. Ne la change pas sans procédure de rotation et de récupération.'))
     if not security or not security['enabled']:
-        warnings.append(('Double authentification', 'La double authentification du propriétaire n’est pas activée. Active-la avant de gérer de vrais paiements.'))
+        warnings.append(('Double authentification (optionnelle)', 'Elle est désactivée par défaut et ne bloque pas les commandes du propriétaire. Son activation reste recommandée pour renforcer la protection lorsque la plateforme gère de vrais paiements.'))
     if not backups:
         warnings.append(('Sauvegarde', 'Aucune sauvegarde locale récente trouvée. Télécharge une sauvegarde et conserve-la hors du serveur.'))
     return render_template('owner_operations.html', stats=stats, events=events, days=days, storage=storage,

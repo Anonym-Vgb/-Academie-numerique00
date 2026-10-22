@@ -20,9 +20,9 @@
     @media(max-width:700px){.campus-live-indicator{padding:.35rem}.campus-live-indicator .live-label{display:none}}
   </style>
   <title>{% block title %}Campus Numérique — Apprendre, pratiquer, progresser{% endblock %}</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=1.6.1-fidelisation-assistance">
-  {% if current_user and current_user.status=='approved' %}<link rel="stylesheet" href="{{ url_for('static', filename='governance.css') }}?v=1.6.1-fidelisation-assistance">{% endif %}
-  {% if current_user and current_user.role=='owner' and request.endpoint in ['owner_commerce','owner_commerce_tracking'] %}<link rel="stylesheet" href="{{ url_for('static', filename='owner_hacker.css') }}?v=1.6.1-fidelisation-assistance">{% endif %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=1.6.1-ui-dark-contrast-fix1">
+  {% if current_user and current_user.status=='approved' %}<link rel="stylesheet" href="{{ url_for('static', filename='governance.css') }}?v=1.6.1-ui-dark-contrast-fix1">{% endif %}
+  {% if current_user and current_user.role=='owner' and request.endpoint in ['owner_commerce','owner_commerce_tracking'] %}<link rel="stylesheet" href="{{ url_for('static', filename='owner_hacker.css') }}?v=1.6.1-ui-dark-contrast-fix1">{% endif %}
   <style>
     .session-checklist-form,.checklist-question,.interactive-question{border:1px solid var(--line,#dce4ef);border-radius:13px;padding:.9rem;margin:.7rem 0;min-width:0}
     .checklist-question legend,.interactive-question legend{padding:0 .35rem;font-weight:700}

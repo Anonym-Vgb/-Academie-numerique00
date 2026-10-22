@@ -921,3 +921,228 @@ h1,h2,h3,strong{font-family:Inter,"Segoe UI",system-ui,sans-serif;letter-spacing
 :root[data-theme="dark"] .help-hero,:root[data-theme="dark"] .help-ticket-card,:root[data-theme="dark"] .help-status-counters>a{background:#131e2d;border-color:#35445a;color:#e8eef8}:root[data-theme="dark"] .help-compose input,:root[data-theme="dark"] .help-compose select,:root[data-theme="dark"] .help-compose textarea,:root[data-theme="dark"] .help-reply-form textarea,:root[data-theme="dark"] .owner-support-reply textarea,:root[data-theme="dark"] .owner-support-reply select{background:#101827;color:#edf3fb;border-color:#3a4960}:root[data-theme="dark"] .help-message{background:#202d40;border-color:#3c4c64;color:#edf3fb}:root[data-theme="dark"] .help-message.is-mine{background:#1b3556;border-color:#3f6798}:root[data-theme="dark"] .help-status.status-open{background:#422f15;color:#ffdf9d;border-color:#795a27}:root[data-theme="dark"] .help-status.status-in_progress{background:#1c3156;color:#c6dcff;border-color:#3d5c91}:root[data-theme="dark"] .help-status.status-resolved{background:#163a2b;color:#baf0cf;border-color:#2d6a4c}:root[data-theme="dark"] .help-hero-symbol,:root[data-theme="dark"] .help-count{background:#1d2b40;color:#c9ddff}
 @media(max-width:900px){.help-layout{grid-template-columns:1fr}.help-compose{position:static}.help-status-counters{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:560px){.help-hero{align-items:flex-start}.help-hero-symbol{width:42px;height:42px;flex-basis:42px;border-radius:13px;font-size:1.4rem}.help-ticket-header{display:grid}.help-message{max-width:100%;width:100%}.help-status-counters{grid-template-columns:repeat(2,minmax(0,1fr))}.help-ticket-card{padding:.8rem}}
+
+
+/* 1.6.1 — Correctif de contraste sombre (Render/PostgreSQL inchangé)
+   Ces règles sont placées en dernier pour corriger les composants ajoutés tardivement
+   qui conservaient une couleur de texte conçue pour un fond blanc. */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ink: #edf2fb;
+  --text: #edf2fb;
+  --muted: #bdc9da;
+  --paper: #101722;
+  --white: #182335;
+  --surface: #182335;
+  --surface-soft: #222f45;
+  --surface-1: #182335;
+  --surface-2: #222f45;
+  --card: #182335;
+  --panel: #182335;
+  --border: #36445b;
+  --line: #36445b;
+}
+
+/* Labels de formulaires et textes explicatifs qui héritaient encore de gris sombres. */
+:root[data-theme="dark"] form label,
+:root[data-theme="dark"] .panel label,
+:root[data-theme="dark"] fieldset legend,
+:root[data-theme="dark"] .inline-admin-form label,
+:root[data-theme="dark"] .token-decision-form label,
+:root[data-theme="dark"] .gov-reason,
+:root[data-theme="dark"] .gov-hold-form label,
+:root[data-theme="dark"] .help-compose label,
+:root[data-theme="dark"] .help-reply-form label,
+:root[data-theme="dark"] .owner-support-reply label {
+  color: #d8e2f1 !important;
+}
+:root[data-theme="dark"] .hero-copy > p,
+:root[data-theme="dark"] .lead,
+:root[data-theme="dark"] .prose,
+:root[data-theme="dark"] .check-list,
+:root[data-theme="dark"] .auth-aside p,
+:root[data-theme="dark"] .auth-aside li,
+:root[data-theme="dark"] .page-heading p,
+:root[data-theme="dark"] .section-heading p,
+:root[data-theme="dark"] .course-hero .lead {
+  color: #c4d0e2 !important;
+}
+
+/* Menu deroulant : le fond devient sombre, donc ses liens et descriptions aussi. */
+:root[data-theme="dark"] .nav-group > summary,
+:root[data-theme="dark"] .nav-account > summary,
+:root[data-theme="dark"] .nav-menu > a,
+:root[data-theme="dark"] .nav-menu b,
+:root[data-theme="dark"] .nav-account-intro b,
+:root[data-theme="dark"] .account-label {
+  color: #edf2fb !important;
+}
+:root[data-theme="dark"] .nav-menu small,
+:root[data-theme="dark"] .nav-account-intro small,
+:root[data-theme="dark"] .nav-menu .muted {
+  color: #bdc9da !important;
+}
+:root[data-theme="dark"] .nav-menu,
+:root[data-theme="dark"] .account-menu,
+:root[data-theme="dark"] .nav-menu-right {
+  background: #182335 !important;
+  color: #edf2fb !important;
+  border-color: #36445b !important;
+}
+:root[data-theme="dark"] .nav-menu > a:hover,
+:root[data-theme="dark"] .nav-group > summary:hover,
+:root[data-theme="dark"] .nav-group[open] > summary,
+:root[data-theme="dark"] .nav-menu > a:focus-visible {
+  background: #263954 !important;
+  color: #ffffff !important;
+}
+
+/* Consoles administratives, panneaux de gestion et cartes parfois restées blanches. */
+:root[data-theme="dark"] .panel,
+:root[data-theme="dark"] .auth-panel,
+:root[data-theme="dark"] .admin-section,
+:root[data-theme="dark"] .admin-launchpad,
+:root[data-theme="dark"] .admin-launchpad-actions > a,
+:root[data-theme="dark"] .quick-grid > a,
+:root[data-theme="dark"] .quick-grid-pro > a,
+:root[data-theme="dark"] .journey-grid article,
+:root[data-theme="dark"] .faq-list details,
+:root[data-theme="dark"] .owner-action-card,
+:root[data-theme="dark"] .owner-claim-card,
+:root[data-theme="dark"] .learning-window,
+:root[data-theme="dark"] .floating-note,
+:root[data-theme="dark"] .floating-insight,
+:root[data-theme="dark"] .floating-subject,
+:root[data-theme="dark"] .proof-strip,
+:root[data-theme="dark"] .audience-cards article,
+:root[data-theme="dark"] .welcome-caption,
+:root[data-theme="dark"] .ops-panel,
+:root[data-theme="dark"] .ops-metric,
+:root[data-theme="dark"] .gov-panel,
+:root[data-theme="dark"] .gov-metrics article,
+:root[data-theme="dark"] .gov-account,
+:root[data-theme="dark"] .gov-check,
+:root[data-theme="dark"] .help-ticket-card,
+:root[data-theme="dark"] .help-status-counters > a,
+:root[data-theme="dark"] .retention-card,
+:root[data-theme="dark"] .retention-stat,
+:root[data-theme="dark"] .workspace-card,
+:root[data-theme="dark"] .assignment-card,
+:root[data-theme="dark"] .tutor-directory-card {
+  background-color: #182335 !important;
+  color: #edf2fb !important;
+  border-color: #36445b !important;
+}
+:root[data-theme="dark"] .panel h1,
+:root[data-theme="dark"] .panel h2,
+:root[data-theme="dark"] .panel h3,
+:root[data-theme="dark"] .panel h4,
+:root[data-theme="dark"] .panel p,
+:root[data-theme="dark"] .panel li,
+:root[data-theme="dark"] .panel small,
+:root[data-theme="dark"] .panel legend,
+:root[data-theme="dark"] .auth-panel h1,
+:root[data-theme="dark"] .auth-panel h2,
+:root[data-theme="dark"] .auth-panel p,
+:root[data-theme="dark"] .admin-section h2,
+:root[data-theme="dark"] .admin-section h3,
+:root[data-theme="dark"] .admin-section p,
+:root[data-theme="dark"] .admin-launchpad-copy h2,
+:root[data-theme="dark"] .admin-launchpad-copy p,
+:root[data-theme="dark"] .admin-launchpad-actions b,
+:root[data-theme="dark"] .admin-launchpad-actions small,
+:root[data-theme="dark"] .journey-grid h3,
+:root[data-theme="dark"] .journey-grid p,
+:root[data-theme="dark"] .faq-list summary,
+:root[data-theme="dark"] .faq-list details p,
+:root[data-theme="dark"] .owner-action-card,
+:root[data-theme="dark"] .owner-action-card strong,
+:root[data-theme="dark"] .owner-action-card small,
+:root[data-theme="dark"] .ops-panel h2,
+:root[data-theme="dark"] .ops-panel h3,
+:root[data-theme="dark"] .ops-panel p,
+:root[data-theme="dark"] .gov-panel h2,
+:root[data-theme="dark"] .gov-panel h3,
+:root[data-theme="dark"] .gov-panel p,
+:root[data-theme="dark"] .gov-account h3,
+:root[data-theme="dark"] .gov-account p,
+:root[data-theme="dark"] .help-ticket-card h2,
+:root[data-theme="dark"] .help-ticket-card h3,
+:root[data-theme="dark"] .help-ticket-card p,
+:root[data-theme="dark"] .retention-card h2,
+:root[data-theme="dark"] .retention-card p,
+:root[data-theme="dark"] .workspace-card h3,
+:root[data-theme="dark"] .workspace-card p,
+:root[data-theme="dark"] .assignment-card h2,
+:root[data-theme="dark"] .assignment-card h3,
+:root[data-theme="dark"] .assignment-card p,
+:root[data-theme="dark"] .tutor-directory-card h2,
+:root[data-theme="dark"] .tutor-directory-card h3,
+:root[data-theme="dark"] .tutor-directory-card p {
+  color: #edf2fb !important;
+}
+:root[data-theme="dark"] .panel .muted,
+:root[data-theme="dark"] .panel .fineprint,
+:root[data-theme="dark"] .admin-section .muted,
+:root[data-theme="dark"] .admin-section small,
+:root[data-theme="dark"] .admin-launchpad-copy p,
+:root[data-theme="dark"] .admin-launchpad-actions small,
+:root[data-theme="dark"] .journey-grid p,
+:root[data-theme="dark"] .faq-list details p,
+:root[data-theme="dark"] .gov-heading p,
+:root[data-theme="dark"] .gov-account-name p,
+:root[data-theme="dark"] .gov-footnote,
+:root[data-theme="dark"] .ops-muted,
+:root[data-theme="dark"] .help-ticket-card small,
+:root[data-theme="dark"] .help-ticket-card time,
+:root[data-theme="dark"] .retention-card small,
+:root[data-theme="dark"] .workspace-card p,
+:root[data-theme="dark"] .assignment-card .muted,
+:root[data-theme="dark"] .tutor-directory-card .muted {
+  color: #bdc9da !important;
+}
+:root[data-theme="dark"] .panel a:not(.button),
+:root[data-theme="dark"] .admin-section a:not(.button),
+:root[data-theme="dark"] .admin-launchpad-actions a,
+:root[data-theme="dark"] .ops-panel a:not(.button),
+:root[data-theme="dark"] .gov-panel a:not(.button),
+:root[data-theme="dark"] .help-ticket-card a:not(.button),
+:root[data-theme="dark"] .retention-card a:not(.button),
+:root[data-theme="dark"] .assignment-card a:not(.button),
+:root[data-theme="dark"] .tutor-directory-card a:not(.button) {
+  color: #a9c4ff;
+}
+:root[data-theme="dark"] .gov-danger-button,
+:root[data-theme="dark"] .nav-cta {
+  color: #ffffff !important;
+}
+
+/* Entrées, QCM, glisser-déposer et textes dynamiques : contraste cohérent. */
+:root[data-theme="dark"] .checklist-answer-buttons span,
+:root[data-theme="dark"] .qcm-options span,
+:root[data-theme="dark"] .drag-sort-list li,
+:root[data-theme="dark"] .checklist-question,
+:root[data-theme="dark"] .interactive-question {
+  background-color: #182335 !important;
+  color: #edf2fb !important;
+  border-color: #465570 !important;
+}
+:root[data-theme="dark"] .checklist-answer-buttons label,
+:root[data-theme="dark"] .qcm-options label,
+:root[data-theme="dark"] .drag-sort-label,
+:root[data-theme="dark"] .checklist-question legend,
+:root[data-theme="dark"] .interactive-question legend {
+  color: #e2eaf7 !important;
+}
+:root[data-theme="dark"] .announcement-popup,
+:root[data-theme="dark"] .campus-live-refresh-banner {
+  background: #182335 !important;
+  color: #edf2fb !important;
+  border-color: #465570 !important;
+}
+:root[data-theme="dark"] .nav-group summary .chevron,
+:root[data-theme="dark"] .section-heading .muted,
+:root[data-theme="dark"] .course-meta,
+:root[data-theme="dark"] .fineprint {
+  color: #bdc9da !important;
+}

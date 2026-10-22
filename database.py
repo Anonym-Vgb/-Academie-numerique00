@@ -70,7 +70,7 @@ def _live_topic_for_statement(statement: str):
         return "commerce"
     if table in {"users", "groups_table", "group_members", "group_requests",
                  "admin_permissions", "admin_permission_profiles", "temporary_bans",
-                 "owner_governance_audit", "disciplinary_cases"}:
+                 "owner_governance_audit", "disciplinary_cases", "trusted_tutors"}:
         return "accounts"
     if ("report" in table or "moderation" in table or "shared_media" in table or
         table.startswith("tutor_private_documents")):

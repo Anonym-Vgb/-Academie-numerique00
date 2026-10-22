@@ -1,3 +1,10 @@
+## Correctif de gouvernance — MFA facultative et tuteurs de confiance (22 octobre 2026)
+- La double authentification du propriétaire est désactivée par défaut et facultative. Tant qu’elle est désactivée, les routes du propriétaire restent accessibles normalement; si elle est activée par le propriétaire, le contrôle MFA à la connexion et la revalidation des opérations sensibles continuent de s’appliquer.
+- Le centre de commandement inclut `/owner/trusted-tutors`, réservé au propriétaire, pour accorder/révoquer un statut de confiance avec motif et journal d’activité.
+- Seuls les comptes tuteur approuvés avec un profil de tuteur approuvé sont éligibles. Le statut dispense de la revue manuelle ordinaire des nouvelles soumissions de cours uniquement, après contrôle technique des leçons, fichiers et médias attachés.
+- Les frais de soumission, le contrôle du portefeuille, les restrictions de compte, les droits d’accès, la sécurité, les paiements, les documents privés et les signalements ne sont pas exemptés. Les cours déjà en attente ne sont pas publiés rétroactivement.
+- Tests ciblés des contrats MFA/confiance, chiffrement TOTP et de secours exécutés; compilation Python et syntaxe Jinja vérifiées. Tests d’intégration en direct sur Render non exécutés dans l’environnement de préparation.
+
 # Mise à niveau propriétaire — sécurité et pilotage (cumulative 1.6.1)
 
 - Centre de pilotage `/owner/operations` : compteurs, événements du grand livre, périodes 7/30/90/365 jours, exports CSV du grand livre et du journal, diagnostics de stockage et de sauvegarde.

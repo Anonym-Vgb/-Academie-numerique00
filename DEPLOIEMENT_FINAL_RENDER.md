@@ -1,6 +1,6 @@
 # Déploiement final — Campus Numérique 1.6.1
 
-Cette archive reprend la version cumulative des étapes 1 à 8 et ajoute la mise à niveau propriétaire (MFA obligatoire, pilotage, exports et commandes d’urgence). Déploie-la comme un commit unique dans le dépôt GitHub relié à Render. Lis aussi `GUIDE_PRIORITES_PROPRIETAIRE.md` avant d’activer les fonctions privilégiées.
+Cette archive reprend la version cumulative du site et ajoute la mise à niveau propriétaire : MFA optionnelle (activation au choix du propriétaire), tuteurs de confiance, pilotage, exports et commandes d’urgence. Déploie-la comme un commit unique dans le dépôt GitHub relié à Render. Lis aussi `GUIDE_PRIORITES_PROPRIETAIRE.md` avant d’activer les fonctions privilégiées.
 
 ## Avant de déployer
 
@@ -26,8 +26,9 @@ Cette archive reprend la version cumulative des étapes 1 à 8 et ajoute la mise
 4. Aperçu des médias autorisés puis achat d’un cours payant avec contrôle du solde, du journal et de l’accès accordé. Ne teste qu’avec des comptes et montants fictifs.
 5. Portefeuille, demandes/transferts de jetons, chat individuel/général, notifications, Radar Live, retour navigateur et thèmes clair/sombre.
 6. Vérifie les journaux Render et `/health` après redémarrage.
-7. Enrôle immédiatement la double authentification du propriétaire dans `/owner/security` en donnant le mot de passe actuel et le code `VAGABOND_OWNER_REGISTRATION_PIN`; sauvegarde les dix codes de secours. Tant que le MFA n’est pas actif, les autres modules privilégiés du propriétaire sont bloqués.
-8. Teste le mode maintenance, le bouton de commerce, les exports CSV, une sauvegarde téléchargeable et la revalidation MFA sur une base de test avant de travailler sur des transactions réelles.
+7. La double authentification est facultative et désactivée par défaut. Vérifie que le propriétaire conserve l’accès complet quand elle est désactivée. Si tu choisis de l’activer, ouvre `/owner/security`, suis l’enrôlement et sauvegarde les dix codes de secours.
+8. Teste `/owner/trusted-tutors` avec un compte tuteur de test approuvé : attribue puis révoque le statut, et vérifie qu’une nouvelle soumission passe de l’auto-publication à la revue manuelle.
+9. Teste le mode maintenance, le bouton de commerce, les exports CSV, une sauvegarde téléchargeable et, si MFA est activée, la revalidation sur une base de test avant de travailler sur des transactions réelles.
 
 ## Limites à ne pas ignorer
 

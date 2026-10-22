@@ -41,10 +41,11 @@ class OwnerOperationsContractTests(unittest.TestCase):
         self.assertIn('name="owner_pin"', self.security_template)
         self.assertIn('name="password"', self.security_template)
 
-    def test_owner_without_mfa_cannot_use_other_privileged_routes(self):
-        self.assertIn("if not enabled:", self.app)
-        self.assertIn("'owner_control_center', 'owner_security'", self.app)
-        self.assertIn("Active la double authentification avant d’accéder aux opérations privilégiées", self.app)
+    def test_owner_keeps_full_control_when_optional_mfa_is_disabled(self):
+        self.assertIn("# MFA is optional. When disabled, the owner keeps full access", self.app)
+        self.assertIn("if enabled:", self.app)
+        self.assertNotIn("Active la double authentification avant d’accéder aux opérations privilégiées", self.app)
+        self.assertIn("La double authentification est facultative", self.security_template)
 
     def test_failed_mfa_attempts_trigger_persistent_lockout(self):
         self.assertIn("mfa_blocked_until", self.app)
