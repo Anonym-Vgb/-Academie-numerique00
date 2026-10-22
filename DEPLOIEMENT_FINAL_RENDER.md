@@ -1,12 +1,12 @@
 # Déploiement final — Campus Numérique 1.6.1
 
-Cette archive regroupe les changements des étapes 1 à 8. Déploie cette version comme un commit unique dans le dépôt GitHub relié à Render.
+Cette archive reprend la version cumulative des étapes 1 à 8 et ajoute la mise à niveau propriétaire (MFA obligatoire, pilotage, exports et commandes d’urgence). Déploie-la comme un commit unique dans le dépôt GitHub relié à Render. Lis aussi `GUIDE_PRIORITES_PROPRIETAIRE.md` avant d’activer les fonctions privilégiées.
 
 ## Avant de déployer
 
 1. Fais une sauvegarde/export de la base PostgreSQL actuelle et conserve le code source précédent pour pouvoir revenir en arrière.
 2. Dans Render → service `campus-numerique` → **Environment**, conserve les variables déjà configurées. Ne publie jamais leurs valeurs.
-3. Vérifie particulièrement `DATABASE_URL` (base PostgreSQL persistante), `VAGABOND_SECRET_KEY` et `VAGABOND_OWNER_REGISTRATION_PIN`. Le code propriétaire doit être long, privé et non trivial; ne le mets pas dans GitHub.
+3. Vérifie particulièrement `DATABASE_URL` (base PostgreSQL persistante), `VAGABOND_SECRET_KEY` et `VAGABOND_OWNER_REGISTRATION_PIN`. Le code propriétaire doit être long, privé et non trivial; ne le mets pas dans GitHub. Si `VAGABOND_SECRET_KEY` n’existe pas encore en tant que variable Render stable, définis-la avant le premier enrôlement MFA. Ne change plus cette valeur après activation du MFA : elle sert au chiffrement des graines TOTP et à la validation des codes de secours.
 4. `render.yaml` définit `pip install -r requirements.txt` et la commande Gunicorn de démarrage. Ne remplace pas la commande par une commande locale.
 5. Vérifie que la branche déployée contient bien `app.py`, `templates/`, `static/`, `requirements.txt` et `render.yaml`.
 
@@ -26,10 +26,12 @@ Cette archive regroupe les changements des étapes 1 à 8. Déploie cette versio
 4. Aperçu des médias autorisés puis achat d’un cours payant avec contrôle du solde, du journal et de l’accès accordé. Ne teste qu’avec des comptes et montants fictifs.
 5. Portefeuille, demandes/transferts de jetons, chat individuel/général, notifications, Radar Live, retour navigateur et thèmes clair/sombre.
 6. Vérifie les journaux Render et `/health` après redémarrage.
+7. Enrôle immédiatement la double authentification du propriétaire dans `/owner/security` en donnant le mot de passe actuel et le code `VAGABOND_OWNER_REGISTRATION_PIN`; sauvegarde les dix codes de secours. Tant que le MFA n’est pas actif, les autres modules privilégiés du propriétaire sont bloqués.
+8. Teste le mode maintenance, le bouton de commerce, les exports CSV, une sauvegarde téléchargeable et la revalidation MFA sur une base de test avant de travailler sur des transactions réelles.
 
 ## Limites à ne pas ignorer
 
-- Les tests de contrat et contrôles statiques sont passés dans l’environnement de préparation, mais la suite complète d’intégration n’a pas pu être exécutée ici car Flask n’y est pas installé. Une validation sur Render et, idéalement, sur un environnement de test est nécessaire avant l’ouverture publique.
+- Les tests isolés TOTP/chiffrement/codes de secours, les tests de contrat et l’analyse syntaxique Jinja sont passés. La suite complète d’intégration n’a pas pu être exécutée ici : Flask n’est pas installé et l’index de dépendances était inaccessible. Une validation sur un service Render de test est obligatoire avant l’ouverture publique.
 - Les chemins de fichiers sous `/tmp` sont éphémères. Les médias, pièces jointes et preuves peuvent disparaître lors d’un redémarrage même si les lignes correspondantes sont conservées dans PostgreSQL. Configure un stockage de fichiers durable avant d’utiliser la plateforme avec de vrais documents ou paiements.
 - Ne lance pas la réinitialisation du campus en production sans sauvegarde vérifiée : l’opération est destructive.
 - Le fichier `render.yaml` peut déclarer des variables à renseigner manuellement (`sync: false`). Vérifie les variables dans le tableau de bord Render; ne partage aucune valeur secrète.

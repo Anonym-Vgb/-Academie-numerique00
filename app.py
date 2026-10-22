@@ -12,6 +12,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 from urllib.parse import urlparse, parse_qs, urlencode, urlsplit, urlunsplit
 from database import connect_database, using_postgres
+from owner_security_utils import (generate_totp_secret, verify_totp, generate_recovery_codes, consume_recovery_code, otpauth_uri, protect_totp_secret, reveal_totp_secret, encrypt_owner_payload, decrypt_owner_payload)
 
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get('VAGABOND_DATA_DIR', BASE / 'data')); DATA.mkdir(parents=True, exist_ok=True)
@@ -725,9 +726,24 @@ def init_db():
       action TEXT NOT NULL, object_type TEXT NOT NULL DEFAULT '', object_id INTEGER, reason TEXT NOT NULL DEFAULT '',
       details_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_owner_governance_audit_created ON owner_governance_audit(created_at DESC);
+    CREATE TABLE IF NOT EXISTS owner_security_settings(
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      totp_secret TEXT NOT NULL DEFAULT '', pending_secret TEXT NOT NULL DEFAULT '',
+      enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)),
+      recovery_hashes_json TEXT NOT NULL DEFAULT '[]',
+      recovery_display_once TEXT NOT NULL DEFAULT '',
+      mfa_failed_attempts INTEGER NOT NULL DEFAULT 0, mfa_blocked_until REAL NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     """)
     # Enforce case-insensitive usernames on PostgreSQL too (registration normalizes to lowercase).
     conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_casefold ON users(LOWER(username))')
+    owner_security_columns={row[1] for row in conn.execute('PRAGMA table_info(owner_security_settings)').fetchall()}
+    if 'recovery_display_once' not in owner_security_columns:
+        conn.execute("ALTER TABLE owner_security_settings ADD COLUMN recovery_display_once TEXT NOT NULL DEFAULT ''")
+    if 'mfa_failed_attempts' not in owner_security_columns:
+        conn.execute('ALTER TABLE owner_security_settings ADD COLUMN mfa_failed_attempts INTEGER NOT NULL DEFAULT 0')
+    if 'mfa_blocked_until' not in owner_security_columns:
+        conn.execute('ALTER TABLE owner_security_settings ADD COLUMN mfa_blocked_until REAL NOT NULL DEFAULT 0')
     conn.executemany('INSERT OR IGNORE INTO app_settings(key,value) VALUES(?,?)', [
       ('commercial_mode','1'),('token_price_fcfa','100'),('orange_money_number','54513398'),
       ('student_exchange_fee_percent','0'),('tutor_exchange_fee_percent','5'),
@@ -737,7 +753,7 @@ def init_db():
       ('bot_notify_uploaders','1'),('bot_auto_certify_community_media','0'),
       ('chat_media_cleanup_enabled','1'),('chat_media_retention_minutes','15'),
       ('chat_text_cleanup_enabled','1'),('chat_message_retention_days','30'),
-      ('chat_cleanup_last_run','2000-01-01T00:00:00+00:00')])
+      ('chat_cleanup_last_run','2000-01-01T00:00:00+00:00'),('maintenance_mode','0'),('maintenance_message','Le campus est temporairement en maintenance. Réessaie un peu plus tard.')])
     # Forward-compatible schema migration for existing installations.
     login_session_columns={row[1] for row in conn.execute('PRAGMA table_info(login_sessions)').fetchall()}
     if 'last_activity_at' not in login_session_columns:
@@ -1662,6 +1678,75 @@ def load_user_and_check_csrf():
             flash('Réponds à la confirmation de fin de séance en attente pour poursuivre.','warning')
             return redirect(url_for('tutor_sessions')+'#session-'+str(pending_confirmation['id']))
 
+@app.before_request
+def enforce_owner_mfa_and_maintenance():
+    endpoint = request.endpoint or ''
+    public_endpoints = {'static', 'health', 'login', 'logout', 'register', 'track_registration',
+                        'owner_mfa_verify', 'owner_mfa_reverify', 'maintenance_page', 'csrf_token_api'}
+    if request.path.startswith('/static/') or endpoint in public_endpoints or endpoint == 'internal_maintenance':
+        return None
+    if getattr(g, 'user', None) and g.user['role'] == 'owner':
+        try:
+            enabled = owner_security_is_enabled(get_db(), int(g.user['id']))
+        except Exception:
+            enabled = False
+        verified_at = session.get('owner_mfa_verified_at')
+        # Until the owner configures MFA, the only privileged screens available are
+        # the control-center landing page and the MFA setup itself. This makes MFA
+        # a prerequisite for all other owner/admin routes, not just selected forms.
+        if not enabled:
+            if endpoint == 'dashboard':
+                return redirect(url_for('owner_control_center'))
+            if endpoint not in {'owner_control_center', 'owner_security'}:
+                flash('Active la double authentification avant d’accéder aux opérations privilégiées du propriétaire.', 'warning')
+                return redirect(url_for('owner_security', required='1'))
+        else:
+            if not verified_at:
+                target = request.full_path if request.full_path else request.path
+                return redirect(url_for('owner_mfa_reverify', next=target))
+            try:
+                verification_age = time.time() - float(verified_at)
+            except (TypeError, ValueError):
+                verification_age = float('inf')
+            sensitive_owner_gets = {
+                'owner_operations', 'owner_finance_csv', 'owner_activity_csv', 'owner_commerce',
+                'owner_commerce_tracking', 'owner_governance', 'owner_advanced_console',
+                'owner_system_control', 'owner_security', 'owner_reset_campus',
+                'owner_live_surveillance', 'owner_tutor_documents', 'owner_complaints',
+            }
+            requires_fresh_mfa = request.method not in {'GET', 'HEAD', 'OPTIONS'} or endpoint in sensitive_owner_gets
+            if verification_age > 10 * 60 and requires_fresh_mfa:
+                if endpoint in {'owner_finance_csv', 'owner_activity_csv'}:
+                    target = url_for('owner_operations')
+                    repeat = '1'
+                elif request.method in {'GET', 'HEAD', 'OPTIONS'}:
+                    target = safe_redirect_target(request.full_path or request.path)
+                    repeat = None
+                else:
+                    target = safe_redirect_target(request.referrer or url_for('owner_control_center'))
+                    repeat = '1'
+                return redirect(url_for('owner_mfa_reverify', next=target, repeat=repeat))
+    try:
+        maintenance_on = setting_int('maintenance_mode', 0) == 1
+    except Exception:
+        maintenance_on = False
+    if not maintenance_on:
+        return None
+    user = getattr(g, 'user', None)
+    if user and user['role'] == 'owner':
+        return None
+    if user and user['role'] == 'admin' and admin_has_permission('manage_settings', user):
+        return None
+    try:
+        message = setting_value('maintenance_message', 'Le campus est temporairement en maintenance. Réessaie un peu plus tard.')
+    except Exception:
+        message = 'Le campus est temporairement en maintenance. Réessaie un peu plus tard.'
+    response = make_response(render_template('maintenance.html', message=message), 503)
+    response.headers['Retry-After'] = '300'
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
 @app.after_request
 def prevent_stale_session_pages(response):
     # Authenticated pages must not be cached. Also preserve the tab marker across
@@ -1759,6 +1844,56 @@ def owner_audit(c, action, target_user_id=None, object_type='', object_id=None, 
     c.execute('INSERT INTO owner_governance_audit(actor_id,target_user_id,action,object_type,object_id,reason,details_json,created_at) VALUES(?,?,?,?,?,?,?,?)',
       (g.user['id'],target_user_id,action[:80],object_type[:50],object_id,(reason or '')[:700],payload,now()))
     log_action('owner_'+action,object_type,object_id,(reason or '')[:300])
+
+
+def owner_security_row(c, user_id, create=False):
+    row = c.execute('SELECT * FROM owner_security_settings WHERE user_id=?', (int(user_id),)).fetchone()
+    if row is None and create:
+        stamp = now()
+        c.execute('INSERT INTO owner_security_settings(user_id,created_at,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO NOTHING',
+                  (int(user_id), stamp, stamp))
+        c.commit()
+        row = c.execute('SELECT * FROM owner_security_settings WHERE user_id=?', (int(user_id),)).fetchone()
+    return row
+
+
+def owner_security_is_enabled(c, user_id):
+    row = c.execute('SELECT enabled FROM owner_security_settings WHERE user_id=?', (int(user_id),)).fetchone()
+    return bool(row and int(row['enabled'] or 0) == 1)
+
+
+def _consume_owner_recovery(c, user_id, supplied_code):
+    row = owner_security_row(c, user_id)
+    if not row or not row['enabled']:
+        return False
+    try:
+        hashes = json.loads(row['recovery_hashes_json'] or '[]')
+        if not isinstance(hashes, list): hashes = []
+    except (TypeError, ValueError):
+        hashes = []
+    ok, remaining = consume_recovery_code(supplied_code, hashes, APP_SECRET)
+    if ok:
+        c.execute('UPDATE owner_security_settings SET recovery_hashes_json=?,updated_at=? WHERE user_id=?',
+                  (json.dumps(remaining), now(), int(user_id)))
+        c.commit()
+    return ok
+
+
+def verify_owner_mfa_code(c, user_id, supplied_code, *, allow_recovery=True):
+    row = owner_security_row(c, user_id)
+    if not row or not row['enabled']:
+        return False, False
+    stored_secret = str(row['totp_secret'] or '')
+    decoded_secret = reveal_totp_secret(stored_secret, APP_SECRET)
+    if decoded_secret and verify_totp(decoded_secret, supplied_code):
+        if stored_secret and not stored_secret.startswith('fernet:v1:'):
+            c.execute('UPDATE owner_security_settings SET totp_secret=?,updated_at=? WHERE user_id=?',
+                      (protect_totp_secret(stored_secret, APP_SECRET), now(), int(user_id)))
+            c.commit()
+        return True, False
+    if allow_recovery and _consume_owner_recovery(c, user_id, supplied_code):
+        return True, True
+    return False, False
 
 
 def transaction_is_held(c, entity_type, entity_id):
@@ -2602,6 +2737,46 @@ def roles_required(*allowed):
         return wrapped
     return deco
 
+def owner_step_up_required(fn):
+    """Reconfirm owner MFA before sensitive writes, if MFA has been enabled."""
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        user = getattr(g, 'user', None)
+        sensitive_export = request.endpoint in {'owner_finance_csv', 'owner_activity_csv'}
+        if (request.method == 'POST' or sensitive_export) and user and user['role'] == 'owner':
+            try:
+                enabled = owner_security_is_enabled(get_db(), int(user['id']))
+            except Exception:
+                enabled = False
+            try:
+                verified_at = float(session.get('owner_mfa_verified_at') or 0)
+            except (TypeError, ValueError):
+                verified_at = 0
+            if enabled and time.time() - verified_at > 10 * 60:
+                # POST bodies are intentionally not copied into the cookie-based session.
+                # Send the owner to the corresponding GET screen to re-enter the action safely.
+                return_targets = {
+                    'backup_database': url_for('owner_operations'),
+                    'owner_finance_csv': url_for('owner_operations'),
+                    'owner_activity_csv': url_for('owner_operations'),
+                    'save_admin_permissions': url_for('owner_advanced_console') + '#admin-permissions',
+                    'owner_reset_campus': url_for('owner_reset_campus'),
+                    'owner_governance_user_action': url_for('owner_governance') + '#accounts',
+                    'owner_governance_transaction_action': url_for('owner_governance') + '#transactions',
+                    'owner_commerce': url_for('owner_commerce'),
+                    'review_token_payment': url_for('owner_commerce') + '#paiements',
+                    'review_cashout': url_for('owner_commerce') + '#retraits',
+                    'review_course_access_request': url_for('owner_commerce') + '#acces-cours',
+                    'owner_resolve_tutor_session': url_for('owner_commerce') + '#sessions',
+                    'owner_system_control': url_for('owner_system_control'),
+                    'owner_security': url_for('owner_security'),
+                }
+                target = return_targets.get(request.endpoint, url_for('owner_control_center'))
+                return redirect(url_for('owner_mfa_reverify', next=target, repeat='1'))
+        return fn(*args, **kwargs)
+    return wrapped
+
+
 def admin_permission_required(permission):
     def deco(fn):
         @wraps(fn)
@@ -2846,6 +3021,21 @@ def login():
         elif user['status']!='approved':
             _clear_login_failures(c,attempt_key)
             flash('Ton compte attend encore l’approbation du propriétaire. Tu peux consulter ton statut séparément.', 'warning')
+        elif user['role'] == 'owner' and owner_security_is_enabled(c, int(user['id'])):
+            _clear_login_failures(c,attempt_key)
+            # Do not establish a logged-in session until the owner proves possession of the authenticator.
+            if session.get('user_id') and session.get('auth_session_id'):
+                c.execute('DELETE FROM login_sessions WHERE user_id=? AND session_id=?',
+                          (int(session['user_id']), str(session['auth_session_id'])))
+                c.commit()
+            session.clear()
+            session['pending_owner_mfa_user_id'] = int(user['id'])
+            session['pending_owner_mfa_until'] = time.time() + 180
+            session['pending_owner_mfa_failures'] = 0
+            session['pending_owner_mfa_tab_nonce'] = request.form.get('tab_nonce', '')
+            session['pending_owner_mfa_next'] = safe_redirect_target(request.args.get('next'))
+            csrf_token()
+            return redirect(url_for('owner_mfa_verify'))
         else:
             _clear_login_failures(c,attempt_key)
             active_sid = activate_login_session(user['id'], request.form.get('tab_nonce'))
@@ -3842,6 +4032,7 @@ def admin():
 
 @app.route('/owner/admins/<int:user_id>/permissions', methods=['POST'])
 @roles_required('owner')
+@owner_step_up_required
 def save_admin_permissions(user_id):
     c=get_db()
     account=c.execute("SELECT id,role,display_name FROM users WHERE id=?",(user_id,)).fetchone()
@@ -4134,6 +4325,7 @@ def export_activity():
 
 @app.route('/admin/backup', methods=['POST'])
 @roles_required('owner')
+@owner_step_up_required
 def backup_database():
     source=get_db()
     stamp=datetime.now().strftime('%Y%m%d_%H%M%S')
@@ -6409,6 +6601,7 @@ def owner_governance():
 
 @app.route('/owner/governance/users/<int:user_id>', methods=['POST'])
 @roles_required('owner')
+@owner_step_up_required
 def owner_governance_user_action(user_id):
     c=get_db(); action=request.form.get('action','').strip(); reason=request.form.get('reason','').strip()[:700]
     if action not in {'suspend','reactivate','freeze_wallet','unfreeze_wallet','archive_account','restore_account'}: abort(400)
@@ -6461,6 +6654,7 @@ def owner_governance_user_action(user_id):
 
 @app.route('/owner/governance/transactions', methods=['POST'])
 @roles_required('owner')
+@owner_step_up_required
 def owner_governance_transaction_action():
     c=get_db(); entity_type=request.form.get('entity_type','').strip(); action=request.form.get('action','hold').strip(); reason=request.form.get('reason','').strip()[:700]
     try: entity_id=int(request.form.get('entity_id','0'))
@@ -6490,6 +6684,376 @@ def owner_governance_transaction_action():
         c.rollback(); app.logger.exception('Contrôle transaction échoué entity=%s id=%s action=%s',entity_type,entity_id,action)
         flash('Impossible de modifier ce contrôle.','danger')
     return redirect(url_for('owner_governance')+'#transactions')
+
+
+# Owner security/operations routes used for the cumulative operations upgrade.
+
+@app.route('/owner/mfa-verify', methods=['GET', 'POST'])
+def owner_mfa_verify():
+    pending_id = session.get('pending_owner_mfa_user_id')
+    expires = session.get('pending_owner_mfa_until', 0)
+    try:
+        valid_pending = bool(pending_id and float(expires) >= time.time())
+    except (TypeError, ValueError):
+        valid_pending = False
+    if not valid_pending:
+        session.clear()
+        flash('La vérification de sécurité a expiré. Recommence la connexion.', 'warning')
+        return redirect(url_for('login'))
+    c = get_db()
+    user = c.execute("SELECT id,username,display_name,role,status FROM users WHERE id=?", (int(pending_id),)).fetchone()
+    security = owner_security_row(c, int(pending_id))
+    if not user or user['role'] != 'owner' or user['status'] != 'approved' or not security or not security['enabled']:
+        session.clear()
+        flash('La vérification propriétaire n’est plus valide. Reconnecte-toi.', 'warning')
+        return redirect(url_for('login'))
+    try:
+        blocked_until = float(security['mfa_blocked_until'] or 0)
+    except (TypeError, ValueError):
+        blocked_until = 0
+    if blocked_until > time.time():
+        session.clear()
+        flash('La vérification MFA est temporairement verrouillée après plusieurs codes incorrects. Réessaie dans environ 15 minutes.', 'danger')
+        response = make_response(redirect(url_for('login')))
+        response.headers['Retry-After'] = str(max(1, int(blocked_until - time.time())))
+        return response
+    if request.method == 'POST':
+        code = request.form.get('code', '').strip()
+        ok, used_recovery = verify_owner_mfa_code(c, int(pending_id), code, allow_recovery=True)
+        if not ok:
+            failures = int(security['mfa_failed_attempts'] or 0) + 1
+            blocked_until = time.time() + 900 if failures >= 5 else 0
+            c.execute('UPDATE owner_security_settings SET mfa_failed_attempts=?,mfa_blocked_until=?,updated_at=? WHERE user_id=?',
+                      (0 if blocked_until else failures, blocked_until, now(), int(pending_id)))
+            session['pending_owner_mfa_failures'] = failures
+            log_action('owner_mfa_failed', 'user', int(pending_id), f'Échec de vérification MFA; tentatives consécutives={failures}')
+            c.commit()
+            if blocked_until:
+                session.clear()
+                flash('Trop de codes invalides. La vérification est verrouillée pendant environ 15 minutes.', 'danger')
+                response = make_response(redirect(url_for('login')))
+                response.headers['Retry-After'] = '900'
+                return response
+            flash('Code invalide ou déjà utilisé. Vérifie l’heure de ton application d’authentification.', 'danger')
+            return render_template('owner_mfa_verify.html', display_name=user['display_name'], remaining=5-failures), 401
+        c.execute('UPDATE owner_security_settings SET mfa_failed_attempts=0,mfa_blocked_until=0,updated_at=? WHERE user_id=?', (now(), int(pending_id)))
+        c.commit()  # Commit before activate_login_session opens its own write transaction.
+        target = session.get('pending_owner_mfa_next') or url_for('owner_control_center')
+        if target == url_for('dashboard'):
+            target = url_for('owner_control_center')
+        tab_nonce = session.get('pending_owner_mfa_tab_nonce', '')
+        active_sid = activate_login_session(int(pending_id), tab_nonce)
+        if not active_sid:
+            session.clear()
+            flash('Le compte propriétaire est déjà actif dans un autre onglet, navigateur ou appareil. La session existante n’a pas été remplacée.', 'warning')
+            return redirect(url_for('login')), 409
+        session['owner_mfa_verified_at'] = time.time()
+        c.execute('UPDATE users SET last_login_at=? WHERE id=?', (now(), int(pending_id)))
+        log_action('login', 'user', int(pending_id), 'Connexion propriétaire réussie après vérification MFA' + (' avec code de secours à usage unique' if used_recovery else ''))
+        c.commit()
+        return redirect(_with_tab_token(safe_redirect_target(target), session.get('auth_tab_session', '')))
+    return render_template('owner_mfa_verify.html', display_name=user['display_name'], remaining=5)
+
+
+@app.route('/owner/mfa-reverify', methods=['GET', 'POST'])
+@roles_required('owner')
+def owner_mfa_reverify():
+    c = get_db()
+    security = owner_security_row(c, int(g.user['id']))
+    target = safe_redirect_target(request.args.get('next'))
+    if target == url_for('dashboard'):
+        target = url_for('owner_control_center')
+    if not security or not security['enabled']:
+        return redirect(target)
+    try:
+        blocked_until = float(security['mfa_blocked_until'] or 0)
+    except (TypeError, ValueError):
+        blocked_until = 0
+    if blocked_until > time.time():
+        sid = session.get('auth_session_id')
+        if sid:
+            c.execute('DELETE FROM login_sessions WHERE user_id=? AND session_id=?', (int(g.user['id']), str(sid)))
+            c.commit()
+        session.clear()
+        flash('La vérification MFA est temporairement verrouillée après plusieurs codes incorrects. Réessaie dans environ 15 minutes.', 'danger')
+        response = make_response(redirect(url_for('login')))
+        response.headers['Retry-After'] = str(max(1, int(blocked_until - time.time())))
+        return response
+    if request.method == 'POST':
+        ok, used_recovery = verify_owner_mfa_code(c, int(g.user['id']), request.form.get('code', '').strip(), allow_recovery=True)
+        if not ok:
+            failures = int(security['mfa_failed_attempts'] or 0) + 1
+            blocked_until = time.time() + 900 if failures >= 5 else 0
+            c.execute('UPDATE owner_security_settings SET mfa_failed_attempts=?,mfa_blocked_until=?,updated_at=? WHERE user_id=?',
+                      (0 if blocked_until else failures, blocked_until, now(), int(g.user['id'])))
+            session['owner_stepup_failures'] = failures
+            log_action('owner_mfa_stepup_failed', 'user', int(g.user['id']), f'Échec de revalidation MFA; tentatives consécutives={failures}')
+            c.commit()
+            if blocked_until:
+                sid = session.get('auth_session_id')
+                if sid:
+                    c.execute('DELETE FROM login_sessions WHERE user_id=? AND session_id=?', (int(g.user['id']), str(sid)))
+                    c.commit()
+                session.clear()
+                flash('Trop de codes invalides : la session propriétaire a été fermée et la vérification est verrouillée pendant environ 15 minutes.', 'danger')
+                response = make_response(redirect(url_for('login')))
+                response.headers['Retry-After'] = '900'
+                return response
+            flash('Code invalide. Recommence.', 'danger')
+            return render_template('owner_mfa_reverify.html', next_target=target), 401
+        c.execute('UPDATE owner_security_settings SET mfa_failed_attempts=0,mfa_blocked_until=0,updated_at=? WHERE user_id=?', (now(), int(g.user['id'])))
+        session['owner_mfa_verified_at'] = time.time()
+        session.pop('owner_stepup_failures', None)
+        log_action('owner_mfa_stepup_verified', 'user', int(g.user['id']), 'Revalidation MFA réussie' + (' avec code de secours à usage unique' if used_recovery else ''))
+        c.commit()
+        if request.args.get('repeat') == '1':
+            flash('Vérification réussie. Pour éviter de conserver des données sensibles dans la session du navigateur, le formulaire précédent n’a pas été mémorisé : retourne au module et répète l’action.', 'info')
+        return redirect(_with_tab_token(target, session.get('auth_tab_session', '')))
+    return render_template('owner_mfa_reverify.html', next_target=target)
+
+
+@app.route('/owner/security', methods=['GET', 'POST'])
+@roles_required('owner')
+@owner_step_up_required
+def owner_security():
+    c = get_db()
+    uid = int(g.user['id'])
+    security = owner_security_row(c, uid, create=True)
+    if request.method == 'POST':
+        action = request.form.get('action', '')
+        if action == 'begin_setup':
+            if security['enabled']:
+                flash('La double authentification est déjà activée.', 'info')
+            else:
+                account = c.execute('SELECT password_hash FROM users WHERE id=?', (uid,)).fetchone()
+                password_ok = bool(account and check_password_hash(account['password_hash'], request.form.get('password', '')))
+                supplied_pin = request.form.get('owner_pin', '').strip()
+                if not os.environ.get('VAGABOND_SECRET_KEY', '').strip():
+                    flash('Configure d’abord VAGABOND_SECRET_KEY comme variable secrète stable dans Render, puis redéploie et reconnecte-toi avant l’enrôlement MFA.', 'danger')
+                    return redirect(url_for('owner_security'))
+                pin_blocked, _pin_failures = _owner_pin_status(c)
+                if pin_blocked:
+                    flash('Trop de tentatives pour le code propriétaire. Réessaie après environ 30 minutes.', 'danger')
+                    return render_template('owner_security.html', security=security, pending_secret='', issuer_uri='', recovery_codes=None, remaining_recovery=0), 429
+                if not owner_registration_pin_ready():
+                    flash('Configure d’abord VAGABOND_OWNER_REGISTRATION_PIN dans les secrets Render avec un code long et privé, puis réessaie.', 'danger')
+                    return redirect(url_for('owner_security'))
+                if not password_ok or not secrets.compare_digest(supplied_pin, OWNER_REGISTRATION_PIN):
+                    _record_owner_pin_failure(c)
+                    flash('Mot de passe ou code propriétaire incorrect. La configuration MFA n’a pas commencé.', 'danger')
+                    return redirect(url_for('owner_security'))
+                _clear_owner_pin_failures(c)
+                pending = generate_totp_secret()
+                c.execute('UPDATE owner_security_settings SET pending_secret=?,updated_at=? WHERE user_id=?', (protect_totp_secret(pending, APP_SECRET), now(), uid))
+                owner_audit(c, 'owner_mfa_setup_started', uid, 'owner_security', uid, 'Préparation MFA après contrôle mot de passe et code propriétaire')
+                c.commit()
+                flash('Scanne ou saisis la clé dans ton application d’authentification, puis confirme avec un code valide.', 'info')
+            return redirect(url_for('owner_security'))
+        if action == 'confirm_setup':
+            stored_pending = str(security['pending_secret'] or '')
+            pending = reveal_totp_secret(stored_pending, APP_SECRET)
+            if not pending or not verify_totp(pending, request.form.get('code', '')):
+                flash('Le code ne correspond pas à la clé en attente. Vérifie l’heure de ton téléphone et réessaie.', 'danger')
+                return redirect(url_for('owner_security'))
+            clear_codes, hashes = generate_recovery_codes(10, APP_SECRET)
+            c.execute('UPDATE owner_security_settings SET totp_secret=?,pending_secret=?,enabled=1,recovery_hashes_json=?,recovery_display_once=?,mfa_failed_attempts=0,mfa_blocked_until=0,updated_at=? WHERE user_id=?',
+                      (protect_totp_secret(pending, APP_SECRET), '', json.dumps(hashes), encrypt_owner_payload(json.dumps(clear_codes), APP_SECRET), now(), uid))
+            owner_audit(c, 'owner_mfa_enabled', uid, 'owner_security', uid, 'Double authentification activée')
+            c.commit()
+            session['owner_mfa_verified_at'] = time.time()
+            flash('Double authentification activée. Enregistre les codes de secours affichés une seule fois.', 'success')
+            return redirect(url_for('owner_security', recovery='1'))
+        if action in ('disable', 'regenerate_recovery'):
+            account = c.execute('SELECT password_hash FROM users WHERE id=?', (uid,)).fetchone()
+            password_ok = bool(account and check_password_hash(account['password_hash'], request.form.get('password', '')))
+            if not password_ok:
+                flash('Mot de passe actuel incorrect. Aucun code de secours n’a été consommé et aucune modification n’a été appliquée.', 'danger')
+                return redirect(url_for('owner_security'))
+            code_ok, used_recovery = verify_owner_mfa_code(c, uid, request.form.get('code', '').strip(), allow_recovery=True)
+            if not code_ok:
+                flash('Code de sécurité incorrect ou déjà utilisé. Aucune modification appliquée.', 'danger')
+                return redirect(url_for('owner_security'))
+            if action == 'disable':
+                c.execute("UPDATE owner_security_settings SET totp_secret='',pending_secret='',enabled=0,recovery_hashes_json='[]',recovery_display_once='',mfa_failed_attempts=0,mfa_blocked_until=0,updated_at=? WHERE user_id=?", (now(), uid))
+                owner_audit(c, 'owner_mfa_disabled', uid, 'owner_security', uid, 'Double authentification désactivée après revalidation')
+                c.commit()
+                session.pop('owner_mfa_verified_at', None)
+                flash('Double authentification désactivée. Réactive-la si ce compte continue à gérer le site en production.', 'warning')
+                return redirect(url_for('owner_security'))
+            clear_codes, hashes = generate_recovery_codes(10, APP_SECRET)
+            c.execute('UPDATE owner_security_settings SET recovery_hashes_json=?,recovery_display_once=?,updated_at=? WHERE user_id=?', (json.dumps(hashes), encrypt_owner_payload(json.dumps(clear_codes), APP_SECRET), now(), uid))
+            owner_audit(c, 'owner_mfa_recovery_rotated', uid, 'owner_security', uid, 'Codes de secours renouvelés', {'previous_code_used': used_recovery})
+            c.commit()
+            flash('Les anciens codes de secours ont été remplacés. Conserve les nouveaux dans un endroit sûr.', 'success')
+            return redirect(url_for('owner_security', recovery='1'))
+        if action == 'cancel_setup':
+            c.execute('UPDATE owner_security_settings SET pending_secret=?,updated_at=? WHERE user_id=?', ('', now(), uid))
+            owner_audit(c, 'owner_mfa_setup_cancelled', uid, 'owner_security', uid, 'Configuration MFA annulée')
+            c.commit()
+            flash('Configuration en attente annulée.', 'info')
+            return redirect(url_for('owner_security'))
+        abort(400)
+    security = owner_security_row(c, uid, create=True)
+    recovery_codes = None
+    if request.args.get('recovery') == '1':
+        display_row = c.execute('SELECT recovery_display_once FROM owner_security_settings WHERE user_id=?', (uid,)).fetchone()
+        try:
+            parsed_codes = json.loads(decrypt_owner_payload(display_row['recovery_display_once'], APP_SECRET) or '[]') if display_row else []
+            recovery_codes = parsed_codes if isinstance(parsed_codes, list) and parsed_codes else None
+        except (ValueError, TypeError):
+            recovery_codes = None
+        # Erase the clear-text one-time display payload before returning the response.
+        c.execute("UPDATE owner_security_settings SET recovery_display_once='',updated_at=? WHERE user_id=?", (now(), uid))
+        c.commit()
+    pending_secret = reveal_totp_secret(security['pending_secret'], APP_SECRET)
+    issuer_uri = otpauth_uri(pending_secret, str(g.user['username'])) if pending_secret and not security['enabled'] else ''
+    remaining_recovery = 0
+    try:
+        saved_hashes = json.loads(security['recovery_hashes_json'] or '[]')
+        remaining_recovery = len(saved_hashes) if isinstance(saved_hashes, list) else 0
+    except (ValueError, TypeError):
+        pass
+    return render_template('owner_security.html', security=security, pending_secret=pending_secret,
+                           issuer_uri=issuer_uri, recovery_codes=recovery_codes,
+                           remaining_recovery=remaining_recovery)
+
+
+@app.route('/owner/operations')
+@roles_required('owner')
+def owner_operations():
+    c = get_db()
+    requested_days = request.args.get('days', '30')
+    days = int(requested_days) if str(requested_days).isdigit() else 30
+    if days not in (7, 30, 90, 365): days = 30
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec='seconds')
+    online_cutoff = (datetime.now(timezone.utc) - timedelta(seconds=75)).isoformat(timespec='seconds')
+    day_cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(timespec='seconds')
+    stats = {
+        'users_total': int(c.execute('SELECT COUNT(*) FROM users').fetchone()[0]),
+        'users_pending': int(c.execute("SELECT COUNT(*) FROM users WHERE status='pending'").fetchone()[0]),
+        'users_suspended': int(c.execute("SELECT COUNT(*) FROM users WHERE status='suspended'").fetchone()[0]),
+        'users_online': int(c.execute("SELECT COUNT(*) FROM user_presence p JOIN users u ON u.id=p.user_id WHERE u.status='approved' AND p.last_seen_at>=?", (online_cutoff,)).fetchone()[0]),
+        'courses_pending': int(c.execute("SELECT COUNT(*) FROM courses WHERE status='pending_review'").fetchone()[0]),
+        'courses_published': int(c.execute("SELECT COUNT(*) FROM courses WHERE status='published'").fetchone()[0]),
+        'reports_open': int(c.execute("SELECT COUNT(*) FROM moderation_reports WHERE status='pending'").fetchone()[0]),
+        'payments_pending': int(c.execute("SELECT COUNT(*) FROM token_payment_requests WHERE status IN ('awaiting_proof','pending_review')").fetchone()[0]),
+        'cashouts_pending': int(c.execute("SELECT COUNT(*) FROM cashout_requests WHERE status='pending'").fetchone()[0]),
+        'sessions_open': int(c.execute("SELECT COUNT(*) FROM tutor_sessions WHERE status IN ('requested','in_progress','awaiting_confirmation','disputed')").fetchone()[0]),
+        'failed_logins_24h': int(c.execute("SELECT COUNT(*) FROM activity_log WHERE action='login_failed' AND created_at>=?", (day_cutoff,)).fetchone()[0]),
+        'ledger_rows': int(c.execute('SELECT COUNT(*) FROM platform_ledger WHERE created_at>=?', (cutoff,)).fetchone()[0]),
+        'token_flow': int(c.execute('SELECT COALESCE(SUM(tokens_delta),0) FROM platform_ledger WHERE created_at>=?', (cutoff,)).fetchone()[0]),
+        'fcfa_flow': int(c.execute('SELECT COALESCE(SUM(fcfa_delta),0) FROM platform_ledger WHERE created_at>=?', (cutoff,)).fetchone()[0]),
+        'platform_fee_fcfa': int(c.execute("SELECT COALESCE(SUM(fcfa_delta),0) FROM platform_ledger WHERE created_at>=? AND event_type IN ('platform_commission_tokens','permanent_publication_fee_tokens','cashout_fee')", (cutoff,)).fetchone()[0]),
+        'platform_fee_tokens': int(c.execute("SELECT COALESCE(SUM(tokens_delta),0) FROM platform_ledger WHERE created_at>=? AND event_type IN ('platform_commission_tokens','permanent_publication_fee_tokens')", (cutoff,)).fetchone()[0]),
+    }
+    events = c.execute('''SELECT e.id,e.event_type,e.reference_type,e.reference_id,e.user_id,e.tokens_delta,e.fcfa_delta,e.description,e.created_at,
+                                 COALESCE(u.display_name,'Compte indisponible') AS display_name,COALESCE(u.username,'') AS username
+                          FROM platform_ledger e LEFT JOIN users u ON u.id=e.user_id
+                          WHERE e.created_at>=? ORDER BY e.id DESC LIMIT 30''', (cutoff,)).fetchall()
+    storage = _storage_durability_status()
+    backups = sorted([p for p in DATA.glob('campus_numerique_backup_*') if p.is_file()], key=lambda p: p.stat().st_mtime, reverse=True)
+    security = owner_security_row(c, int(g.user['id']), create=True)
+    warnings = []
+    if not storage['durable']:
+        warnings.append(('Stockage à vérifier', storage['detail']))
+    if not os.environ.get('VAGABOND_SECRET_KEY', '').strip():
+        warnings.append(('Secret de déploiement', 'VAGABOND_SECRET_KEY n’est pas explicitement définie dans les secrets Render. Configure une clé longue et stable : elle protège les sessions, le chiffrement de la clé MFA et les condensats des codes de secours. Ne la change pas sans procédure de rotation et de récupération.'))
+    if not security or not security['enabled']:
+        warnings.append(('Double authentification', 'La double authentification du propriétaire n’est pas activée. Active-la avant de gérer de vrais paiements.'))
+    if not backups:
+        warnings.append(('Sauvegarde', 'Aucune sauvegarde locale récente trouvée. Télécharge une sauvegarde et conserve-la hors du serveur.'))
+    return render_template('owner_operations.html', stats=stats, events=events, days=days, storage=storage,
+                           backups=backups[:5], warnings=warnings,
+                           maintenance_mode=setting_int('maintenance_mode', 0) == 1,
+                           commercial_mode=setting_int('commercial_mode', 0) == 1,
+                           database_mode='PostgreSQL' if using_postgres() else 'SQLite local')
+
+
+@app.route('/owner/operations/finance.csv')
+@roles_required('owner')
+@owner_step_up_required
+def owner_finance_csv():
+    c = get_db()
+    requested_days = request.args.get('days', '30')
+    days = int(requested_days) if str(requested_days).isdigit() else 30
+    if days not in (7, 30, 90, 365): days = 30
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec='seconds')
+    rows = c.execute('''SELECT e.id,e.created_at,e.event_type,e.reference_type,e.reference_id,
+                               COALESCE(u.username,''),e.tokens_delta,e.fcfa_delta,e.description
+                        FROM platform_ledger e LEFT JOIN users u ON u.id=e.user_id
+                        WHERE e.created_at>=? ORDER BY e.id DESC''', (cutoff,)).fetchall()
+    stream = io.StringIO()
+    writer = csv.writer(stream)
+    writer.writerow(['id','created_at_utc','event_type','reference_type','reference_id','username','tokens_delta','fcfa_delta','description'])
+    for row in rows:
+        writer.writerow(list(row))
+    owner_audit(c, 'finance_report_exported', None, 'platform_ledger', None,
+                f'Export comptable sur {days} jours', {'row_count': len(rows), 'days': days})
+    c.commit()
+    response = make_response('\ufeff' + stream.getvalue())
+    response.headers['Content-Type'] = 'text/csv; charset=utf-8'
+    response.headers['Content-Disposition'] = f'attachment; filename=campus_finances_{days}_jours.csv'
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+@app.route('/owner/operations/activity.csv')
+@roles_required('owner')
+@owner_step_up_required
+def owner_activity_csv():
+    c = get_db()
+    rows = c.execute('''SELECT a.id,a.created_at,COALESCE(u.username,''),a.action,a.object_type,a.object_id,a.details
+                        FROM activity_log a LEFT JOIN users u ON u.id=a.actor_id ORDER BY a.id DESC LIMIT 10000''').fetchall()
+    stream = io.StringIO()
+    writer = csv.writer(stream)
+    writer.writerow(['id','created_at_utc','username','action','object_type','object_id','details'])
+    for row in rows: writer.writerow(list(row))
+    owner_audit(c, 'activity_report_exported', None, 'activity_log', None,
+                'Export du journal d’activité', {'row_count': len(rows)})
+    c.commit()
+    response = make_response('\ufeff' + stream.getvalue())
+    response.headers['Content-Type'] = 'text/csv; charset=utf-8'
+    response.headers['Content-Disposition'] = 'attachment; filename=campus_journal_activite.csv'
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+@app.route('/owner/system-control', methods=['GET', 'POST'])
+@roles_required('owner')
+@owner_step_up_required
+def owner_system_control():
+    c = get_db()
+    if request.method == 'POST':
+        action = request.form.get('action', '')
+        reason = request.form.get('reason', '').strip()[:500]
+        if action == 'maintenance':
+            enabled = 0 if setting_int('maintenance_mode', 0) else 1
+            message = request.form.get('maintenance_message', '').strip()[:500]
+            if not message: message = 'Le campus est temporairement en maintenance. Réessaie un peu plus tard.'
+            set_setting(c, 'maintenance_mode', enabled)
+            set_setting(c, 'maintenance_message', message)
+            owner_audit(c, 'maintenance_mode_changed', None, 'system', None, reason or ('Mode maintenance activé' if enabled else 'Mode maintenance désactivé'), {'enabled': bool(enabled), 'message': message})
+            c.commit()
+            flash('Mode maintenance activé. Les comptes ordinaires verront la page de maintenance.' if enabled else 'Mode maintenance désactivé. Le campus est à nouveau accessible.', 'warning' if enabled else 'success')
+        elif action == 'commercial':
+            enabled = 0 if setting_int('commercial_mode', 0) else 1
+            set_setting(c, 'commercial_mode', enabled)
+            owner_audit(c, 'commercial_mode_emergency_changed', None, 'settings', None, reason or ('Mode commercial désactivé' if not enabled else 'Mode commercial réactivé'), {'enabled': bool(enabled)})
+            c.commit()
+            flash('Nouvelles opérations commerciales désactivées. Les historiques conservés restent consultables.' if not enabled else 'Mode commercial réactivé.', 'warning' if not enabled else 'success')
+        else:
+            abort(400)
+        return redirect(url_for('owner_system_control'))
+    maintenance = setting_int('maintenance_mode', 0) == 1
+    commercial = setting_int('commercial_mode', 0) == 1
+    return render_template('owner_system_control.html', maintenance=maintenance, commercial=commercial,
+                           maintenance_message=setting_value('maintenance_message', 'Le campus est temporairement en maintenance. Réessaie un peu plus tard.'),
+                           storage=_storage_durability_status())
+
+
+@app.route('/maintenance')
+def maintenance_page():
+    return render_template('maintenance.html', message=setting_value('maintenance_message', 'Le campus est temporairement en maintenance. Réessaie un peu plus tard.')), 503
 
 
 @app.route('/owner/system-check')
@@ -6546,7 +7110,7 @@ def owner_system_check():
 
 def _owner_reset_database(c):
     """Remove operational data while retaining the owner identity and site settings."""
-    preserved = {'users', 'app_settings'}
+    preserved = {'users', 'app_settings', 'owner_security_settings'}
     if using_postgres():
         rows = c.execute("SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename NOT LIKE 'pg_%' AND tablename NOT LIKE 'sql_%'").fetchall()
         tables = sorted({str(row['tablename']) for row in rows if str(row['tablename']) not in preserved})
@@ -6599,6 +7163,7 @@ def _purge_reset_media_files():
 
 @app.route('/owner/reset-campus', methods=['GET', 'POST'])
 @roles_required('owner')
+@owner_step_up_required
 def owner_reset_campus():
     if request.method == 'POST':
         configured_pin = os.environ.get('VAGABOND_OWNER_REGISTRATION_PIN', '').strip()
@@ -6875,6 +7440,7 @@ def owner_surveillance_leave_api(call_id):
 # -----------------------------------------------------------------------------
 @app.route('/owner/commerce', methods=['GET','POST'])
 @roles_required('owner')
+@owner_step_up_required
 def owner_commerce():
     c=get_db()
     if request.method=='POST':
@@ -7110,6 +7676,7 @@ def owner_payment_proof(request_id):
 
 @app.route('/owner/commerce/payments/<int:request_id>', methods=['POST'])
 @roles_required('owner')
+@owner_step_up_required
 def review_token_payment(request_id):
     c=get_db(); decision=request.form.get('decision'); note=request.form.get('note','').strip()[:500]
     if decision not in ('approve','reject'): abort(400)
@@ -7158,6 +7725,7 @@ def review_token_payment(request_id):
 
 @app.route('/owner/commerce/cashouts/<int:request_id>', methods=['POST'])
 @roles_required('owner')
+@owner_step_up_required
 def review_cashout(request_id):
     c=get_db(); decision=request.form.get('decision'); note=request.form.get('note','').strip()[:500]; ref=request.form.get('payment_reference','').strip()[:120]
     if decision not in ('paid','reject'): abort(400)
@@ -7209,6 +7777,7 @@ def course_access():
 
 @app.route('/owner/commerce/course-access/<int:request_id>', methods=['POST'])
 @roles_required('owner')
+@owner_step_up_required
 def review_course_access_request(request_id):
     c=get_db(); decision=request.form.get('decision'); note=request.form.get('note','').strip()[:500]
     try: count=max(1,min(100,int(request.form.get('grant_count',setting_int('default_course_grant_count',3)))))
@@ -8842,6 +9411,7 @@ def tutor_session_action(session_id):
 
 @app.route('/owner/commerce/sessions/<int:session_id>', methods=['POST'])
 @roles_required('owner')
+@owner_step_up_required
 def owner_resolve_tutor_session(session_id):
     c=get_db(); decision=request.form.get('decision'); note=request.form.get('note','').strip()[:500]
     verify_custom=request.form.get('additional_criteria_verified')=='1'

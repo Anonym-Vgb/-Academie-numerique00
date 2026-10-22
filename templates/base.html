@@ -20,7 +20,7 @@
     @media(max-width:700px){.campus-live-indicator{padding:.35rem}.campus-live-indicator .live-label{display:none}}
   </style>
   <title>{% block title %}Campus Numérique — Apprendre, pratiquer, progresser{% endblock %}</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=1.6.1-ui-step8">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=1.6.1-owner-ops">
   {% if current_user and current_user.status=='approved' %}<link rel="stylesheet" href="{{ url_for('static', filename='governance.css') }}?v=1.6.1-ui-step8">{% endif %}
   {% if current_user and current_user.role=='owner' and request.endpoint in ['owner_commerce','owner_commerce_tracking'] %}<link rel="stylesheet" href="{{ url_for('static', filename='owner_hacker.css') }}?v=1.6.1-ui-step8">{% endif %}
   <style>
@@ -173,6 +173,9 @@
       <a class="sidebar-link {% if request.endpoint=='owner_advanced_console' %}active{% endif %}" href="{{ url_for('owner_advanced_console') }}"><span>⚙</span><b>Outils avancés</b></a>
       <a class="sidebar-link {% if request.endpoint=='owner_governance' %}active{% endif %}" href="{{ url_for('owner_governance') }}"><span>⛨</span><b>Gouvernance & sécurité</b></a>
       <a class="sidebar-link {% if request.endpoint=='owner_system_check' %}active{% endif %}" href="{{ url_for('owner_system_check') }}"><span>⌁</span><b>Diagnostic système</b></a>
+      <a class="sidebar-link {% if request.endpoint=='owner_operations' %}active{% endif %}" href="{{ url_for('owner_operations') }}"><span>▥</span><b>Pilotage & rapports</b></a>
+      <a class="sidebar-link {% if request.endpoint=='owner_security' %}active{% endif %}" href="{{ url_for('owner_security') }}"><span>⛨</span><b>Sécurité du propriétaire</b></a>
+      <a class="sidebar-link {% if request.endpoint=='owner_system_control' %}active{% endif %}" href="{{ url_for('owner_system_control') }}"><span>⏻</span><b>Contrôles d’urgence</b></a>
       <a class="sidebar-link {% if request.endpoint=='admin_monitoring' %}active{% endif %}" href="{{ url_for('admin_monitoring') }}"><span>◉</span><b>Supervision détaillée</b><span class="sidebar-live-dot"></span></a>
       <a class="sidebar-link {% if request.endpoint=='owner_live_surveillance' %}active{% endif %}" href="{{ url_for('owner_live_surveillance') }}"><span>▣</span><b>Supervision appels en direct</b><span class="sidebar-live-dot"></span></a>
       <span class="sidebar-section-label">FINANCES & RESSOURCES</span>
@@ -654,7 +657,7 @@
     <p class="campus-assistant-tip">{{ 'Traite d’abord les alertes financières, les comptes à risque et les décisions en attente.' if current_user.role=='owner' else ('Consulte les tâches qui relèvent des droits qui te sont accordés.' if current_user.role=='admin' else ('Prépare tes séances à l’avance et vérifie les demandes en attente.' if current_user.role=='teacher' else 'Suis tes demandes, tes cours et tes prochaines séances au même endroit.')) }}</p>
     <nav>
     {% if current_user.role=='owner' %}
-      <a href="{{ url_for('owner_control_center') }}">Centre de commandement <span>↗</span></a><a href="{{ url_for('owner_live_surveillance') }}">Supervision des appels en direct <span>↗</span></a><a href="{{ url_for('owner_governance') }}">Gouvernance & sécurité <span>↗</span></a><a href="{{ url_for('owner_commerce') }}">Finances & séances <span>↗</span></a><a href="{{ url_for('owner_bot_settings') }}">Régler Bot Campus <span>↗</span></a><a href="{{ url_for('owner_system_check') }}">Diagnostic système <span>↗</span></a>
+      <a href="{{ url_for('owner_control_center') }}">Centre de commandement <span>↗</span></a><a href="{{ url_for('owner_operations') }}">Pilotage & rapports <span>↗</span></a><a href="{{ url_for('owner_security') }}">Sécurité du propriétaire <span>↗</span></a><a href="{{ url_for('owner_system_control') }}">Contrôles d’urgence <span>↗</span></a><a href="{{ url_for('owner_live_surveillance') }}">Supervision des appels en direct <span>↗</span></a><a href="{{ url_for('owner_governance') }}">Gouvernance & sécurité <span>↗</span></a><a href="{{ url_for('owner_commerce') }}">Finances & séances <span>↗</span></a><a href="{{ url_for('owner_bot_settings') }}">Régler Bot Campus <span>↗</span></a><a href="{{ url_for('owner_system_check') }}">Diagnostic système <span>↗</span></a>
     {% elif current_user.role=='admin' %}
       <a href="{{ url_for('admin') }}">Console de gestion <span>↗</span></a><a href="{{ url_for('admin_monitoring') }}">Supervision <span>↗</span></a><a href="{{ url_for('notifications_page') }}">Notifications <span>↗</span></a><a href="{{ url_for('onboarding_guide') }}">Guide des tâches <span>↗</span></a>
     {% elif current_user.role=='teacher' %}

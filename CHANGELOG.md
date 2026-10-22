@@ -1,3 +1,13 @@
+# Mise à niveau propriétaire — sécurité et pilotage (cumulative 1.6.1)
+
+- Centre de pilotage `/owner/operations` : compteurs, événements du grand livre, périodes 7/30/90/365 jours, exports CSV du grand livre et du journal, diagnostics de stockage et de sauvegarde.
+- Sécurité propriétaire `/owner/security` : MFA/TOTP, graines chiffrées, codes de secours à usage unique, validation du mot de passe et du code propriétaire pour l'enrôlement initial, verrouillage MFA persistant après cinq erreurs.
+- MFA rendu obligatoire avant d'ouvrir les autres modules privilégiés; les actions de modification et les vues sensibles sont revalidées après dix minutes.
+- Commandes d'urgence `/owner/system-control` : page 503 pour les utilisateurs ordinaires en mode maintenance et interrupteur de commerce général.
+- Audits des opérations privilégiées conservés; codes MFA et codes de secours exclus des journaux. Migrations additives des champs sécurité pour les bases déjà créées.
+- Dépendance `cryptography` ajoutée pour chiffrer les graines TOTP et la charge de codes de secours temporairement affichée. `VAGABOND_SECRET_KEY` doit être explicitement stable et ne doit pas être régénérée après activation du MFA.
+- Guide de mise en route : `GUIDE_PRIORITES_PROPRIETAIRE.md`. Limite : tests isolés et statiques seulement, pas de test d'intégration Flask/Render dans l'environnement de préparation.
+
 # 1.6.1 — Présentation des profils tuteurs et devoirs
 
 - Refonte des cartes de l’annuaire tuteur et de la console de revue : bios et qualifications longues restent dans leur conteneur, avec affichage dépliable.
