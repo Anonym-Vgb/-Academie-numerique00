@@ -44,7 +44,7 @@ Tant que le compte propriétaire n’existe pas, l’option apparaît sur la pag
 
 ## Suivi d’inscription et sessions
 
-Le demandeur peut consulter `/suivi-inscription` avec son identifiant et son mot de passe. Cette vérification ne crée pas de session et n’accorde pas accès au campus. Les comptes approuvés peuvent ensuite utiliser la page de connexion. Chaque compte ne conserve qu’une session active : une seconde connexion depuis un autre appareil est refusée sans déconnecter la première. Une session expire après 30 minutes d’inactivité. Les sondages de fond ne prolongent pas la session ; un salon de tutorat en direct maintient l’accès jusqu’à l’échéance réservée, nécessaire pour les séances de plusieurs heures. Sur un ordinateur ou un navigateur partagé, déconnecte-toi manuellement après usage : le lien public ne transmet pas les cookies de session, mais un même profil de navigateur déjà connecté conserve son cookie tant qu’il est valide.
+Le demandeur peut consulter `/suivi-inscription` avec son identifiant et son mot de passe. Cette vérification ne crée pas de session et n’accorde pas accès au campus. Les comptes approuvés peuvent ensuite utiliser la page de connexion. Chaque compte ne conserve qu’une session active : une seconde connexion depuis un autre appareil est refusée sans déconnecter la première. Une session expire après 5 minutes d’inactivité. Le compte à rebours du navigateur et la vérification côté serveur utilisent la même durée. Les sondages de fond ne prolongent pas la session ; un salon de tutorat en direct maintient l’accès jusqu’à l’échéance réservée, nécessaire pour les séances de plusieurs heures. Sur un ordinateur ou un navigateur partagé, déconnecte-toi manuellement après usage : le lien public ne transmet pas les cookies de session, mais un même profil de navigateur déjà connecté conserve son cookie tant qu’il est valide.
 
 
 ## Fonctions médias et salons de séance (version 1.4.0)
@@ -64,3 +64,23 @@ La base PostgreSQL permet de conserver les données relationnelles, mais la conf
 - Pour chaque question, une réponse attendue et une explication sont obligatoires. La correction est préparée par le tuteur ; une correction automatique ou une notation indépendante n’est pas revendiquée.
 - Un appel audio vocal utilise WebRTC avec STUN public ; certains réseaux nécessitent un relais TURN. Aucun serveur TURN payant ou credentials TURN ne sont inclus.
 - Ne pas activer le mode commercial avec de vrais fonds tant que la base et les médias ne sont pas dans un stockage durable. Le stockage temporaire `/tmp` sur l’offre gratuite de Render ne garantit pas la conservation de la caisse ou des dossiers.
+
+
+## Verrouillage de production — version 1.6.0
+
+- Configure `DATABASE_URL` avec l’URL interne du service PostgreSQL Render ; ne conserve pas SQLite dans `/tmp` comme base de production. La migration et la présence de cette variable doivent être vérifiées dans le tableau de bord Render avant bascule.
+- Génère une valeur aléatoire d’au moins 32 caractères pour `VAGABOND_CRON_SECRET`. Elle n’est jamais exposée à l’interface. Si tu souhaites le rattrapage des échéances quand Render dort, configure un ordonnanceur externe qui envoie toutes les minutes un `POST` vers `/internal/maintenance` avec `Authorization: Bearer <secret>`. N’inscris jamais le secret dans un dépôt Git ou dans les journaux.
+- La route `/health` expose seulement le type de base, l’état général du stockage et si le secret d’entretien est configuré. Le panneau `/owner/system-check` donne le diagnostic détaillé au propriétaire.
+- Les fichiers de média, copies PDF/images, justificatifs privés et sauvegardes placés dans `/tmp` disparaissent lors d’un redéploiement ou du remplacement de l’instance Render Free. La version 1.6.0 signale ce risque mais ne peut pas rendre le stockage persistant sans disque persistant ou stockage objet durable correctement configuré. Ne traite pas le site comme prêt pour les données sensibles avant cette étape.
+- Le formulaire de suivi d’inscription exige les deux identifiants et ne révèle aucun statut pour un mot de passe incorrect. Les tentatives de connexion sont limitées après cinq échecs par identifiant + origine réseau hachés.
+- Les requêtes ordinaires sont limitées à 16 Mo ; les chats qui acceptent des vidéos à 55 Mo ; les ressources/vidéos de cours à 155 Mo, toujours bornés par `VAGABOND_MAX_CONTENT_LENGTH_MB`. Le service Render doit aussi conserver une marge mémoire suffisante pour les uploads et ne jamais traiter ces plafonds comme une garantie d’acceptation côté hébergeur.
+- Vérifie que `VAGABOND_OWNER_REGISTRATION_PIN` et `VAGABOND_SECRET_KEY` sont gérés uniquement dans les variables d’environnement sécurisées de Render. Ne réinitialise pas la clé secrète en production, car cela invaliderait les cookies de session.
+
+## Test de déploiement obligatoire
+
+1. Vérifier `/health` et `/owner/system-check` avec un compte propriétaire.
+2. Créer une demande Étudiant/Tuteur ; confirmer qu’elle reste en attente, qu’une notification arrive au propriétaire/aux administrateurs autorisés et que le suivi ne révèle rien sans mot de passe.
+3. Refuser puis approuver des demandes de test et vérifier les notifications finales.
+4. Faire 5 connexions ratées, vérifier le HTTP 429, puis attendre l’expiration du blocage.
+5. Créer une séance à échéance courte dans une base de test ; vérifier que le créneau se ferme une seule fois, que les questionnaires sont privés et qu’un seul règlement est conservé.
+6. Après validation de sauvegardes et stockage durable, effectuer un redéploiement test et vérifier que les copies et justificatifs restent accessibles.

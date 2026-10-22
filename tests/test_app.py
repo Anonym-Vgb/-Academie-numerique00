@@ -23,11 +23,17 @@ class CampusSmokeTests(unittest.TestCase):
         match = re.search(r'name="_csrf" value="([^"]+)"', html)
         self.assertIsNotNone(match, f'CSRF token absent from {path}')
         return match.group(1)
-    def register(self, username, display, password='motdepasse-solide-123', requested='learner', owner=False):
+    def register(self, username, display, password='motdepasse-solide-123', requested='learner', owner=False, approve_fixture=True):
         token=self.csrf(path='/register')
         data={'_csrf':token,'username':username,'display_name':display,'password':password,'requested_role':requested}
         if owner: data.update({'claim_owner':'1','owner_pin':'test-owner-registration-key-2026-secure'})
-        return self.client.post('/register', data=data, follow_redirects=True)
+        response=self.client.post('/register', data=data, follow_redirects=True)
+        if approve_fixture and not owner:
+            with campus.app.app_context():
+                c=campus.get_db()
+                c.execute("UPDATE users SET status='approved',approved_at=? WHERE username=? AND status='pending'",(campus.now(),username))
+                c.commit()
+        return response
 
     def _create_pending_token_payment(self, status='awaiting_proof', proof_stored=''):
         with campus.app.app_context():
@@ -73,6 +79,22 @@ class CampusSmokeTests(unittest.TestCase):
             self.assertEqual(c.execute('SELECT token_balance FROM users WHERE id=?',(owner_id,)).fetchone()['token_balance'],before)
             self.assertEqual(c.execute("SELECT COUNT(*) FROM token_ledger WHERE reference_type='token_payment' AND reference_id=?",(payment_id,)).fetchone()[0],0)
 
+    def test_login_is_rate_limited_after_five_failed_attempts(self):
+        token=self.csrf(path='/login')
+        for _ in range(5):
+            response=self.client.post('/login',data={'_csrf':token,'username':'nonexistent-login-target','password':'incorrect'},follow_redirects=True)
+            self.assertEqual(response.status_code,200)
+        blocked=self.client.post('/login',data={'_csrf':token,'username':'nonexistent-login-target','password':'incorrect'},follow_redirects=False)
+        self.assertEqual(blocked.status_code,429)
+        self.assertGreater(int(blocked.headers.get('Retry-After','0')),0)
+        with campus.app.app_context():
+            rows=campus.get_db().execute('SELECT attempt_key,failed_attempts,blocked_until FROM login_attempt_limits').fetchall()
+            self.assertEqual(len(rows),1)
+            self.assertEqual(len(rows[0]['attempt_key']),64)
+            self.assertGreaterEqual(rows[0]['failed_attempts'],5)
+            self.assertTrue(rows[0]['blocked_until'])
+            self.assertNotIn('nonexistent-login-target',rows[0]['attempt_key'])
+
     def test_explicit_owner_claim_and_starter_content(self):
         response=self.register('owner_test','Propriétaire Test',owner=True)
         self.assertEqual(response.status_code,200)
@@ -84,18 +106,21 @@ class CampusSmokeTests(unittest.TestCase):
             self.assertEqual(c.execute('SELECT COUNT(*) FROM lessons').fetchone()[0],102)
             self.assertEqual(c.execute('SELECT COUNT(*) FROM questions').fetchone()[0],3)
             self.assertEqual(c.execute('SELECT COUNT(*) FROM subscriptions_future').fetchone()[0],0)
-    def test_admission_bot_approves_only_public_student_or_tutor_roles(self):
+    def test_public_registration_waits_for_owner_or_authorized_admin_approval(self):
         self.register('owner_test','Propriétaire Test',owner=True)
         self.client.post('/logout',data={'_csrf':self.csrf(path='/dashboard')},follow_redirects=True)
-        self.register('student_test','Étudiant Test')
+        self.register('student_test','Étudiant Test',approve_fixture=False)
         with campus.app.app_context():
             row=campus.get_db().execute('SELECT role,status FROM users WHERE username=?',('student_test',)).fetchone()
-            self.assertEqual((row['role'],row['status']),('learner','approved'))
+            self.assertEqual((row['role'],row['status']),('learner','pending'))
+            owner_id=campus.get_db().execute("SELECT id FROM users WHERE role='owner'").fetchone()['id']
+            student_id=campus.get_db().execute("SELECT id FROM users WHERE username='student_test'").fetchone()['id']
+            self.assertEqual(campus.get_db().execute('SELECT COUNT(*) FROM notifications WHERE user_id=? AND event_key=?',(owner_id,f'registration-pending:{student_id}:owner')).fetchone()[0],1)
     def test_approved_but_not_logged_in_user_cannot_view_courses(self):
         self.register('owner_test','Propriétaire Test',owner=True)
         self.client.post('/logout',data={'_csrf':self.csrf(path='/dashboard')},follow_redirects=True)
         self.register('student_test','Étudiant Test')
-        # Registration is approved by the admission bot but does not create a login session.
+        # The fixture approves this test account, but registration never creates a login session.
         self.assertEqual(self.client.get('/courses').status_code,302)
 
     def test_shared_media_urls_carry_tab_marker_and_download_mode(self):
@@ -147,11 +172,11 @@ class CampusSmokeTests(unittest.TestCase):
             stored_path.unlink(missing_ok=True)
 
     def test_registration_never_auto_assigns_owner(self):
-        response=self.register('first_student','Premier étudiant')
+        response=self.register('first_student','Premier étudiant',approve_fixture=False)
         self.assertEqual(response.status_code,200)
         with campus.app.app_context():
             row=campus.get_db().execute('SELECT role,status FROM users WHERE username=?',('first_student',)).fetchone()
-            self.assertEqual((row['role'],row['status']),('learner','approved'))
+            self.assertEqual((row['role'],row['status']),('learner','pending'))
             self.assertEqual(campus.get_db().execute("SELECT COUNT(*) FROM users WHERE role='owner'").fetchone()[0],0)
         html=self.client.get('/register').get_data(as_text=True)
         self.assertIn('Créer le compte propriétaire du campus',html)
@@ -164,11 +189,13 @@ class CampusSmokeTests(unittest.TestCase):
 
 
     def test_identifier_only_status_lookup_does_not_authenticate_account(self):
-        self.register('tracking_student','Suivi Étudiant')
+        self.register('tracking_student','Suivi Étudiant',approve_fixture=False)
         token=self.csrf(path='/suivi-inscription')
-        response=self.client.post('/suivi-inscription',data={'_csrf':token,'username':'tracking_student'},follow_redirects=True)
+        wrong=self.client.post('/suivi-inscription',data={'_csrf':token,'username':'tracking_student','password':'mot-de-passe-incorrect'},follow_redirects=True)
+        self.assertNotIn('En attente</strong>',wrong.get_data(as_text=True))
+        response=self.client.post('/suivi-inscription',data={'_csrf':token,'username':'tracking_student','password':'motdepasse-solide-123'},follow_redirects=True)
         self.assertEqual(response.status_code,200)
-        self.assertIn('Validé',response.get_data(as_text=True))
+        self.assertIn('En attente',response.get_data(as_text=True))
         with self.client.session_transaction() as sess:
             self.assertNotIn('user_id',sess)
         self.assertEqual(self.client.get('/courses').status_code,302)
@@ -248,7 +275,7 @@ class CampusSmokeTests(unittest.TestCase):
         self.register('owner_test','Propriétaire Test',owner=True)
         with self.client.session_transaction() as sess:
             old_sid=sess['auth_session_id']
-        stale=campus.time.time()-1801
+        stale=campus.time.time()-301
         with campus.app.app_context():
             campus.get_db().execute('UPDATE login_sessions SET last_activity_at=?',(stale,))
             campus.get_db().commit()
@@ -267,9 +294,9 @@ class CampusSmokeTests(unittest.TestCase):
             self.assertIsNotNone(row)
             self.assertEqual(row['session_id'],new_sid)
 
-    def test_session_expires_after_thirty_minutes_without_activity(self):
+    def test_session_expires_after_five_minutes_without_activity(self):
         self.register('owner_test','Propriétaire Test',owner=True)
-        stale=campus.time.time()-1801
+        stale=campus.time.time()-301
         with self.client.session_transaction() as sess:
             sess['auth_last_activity_at']=stale
         with campus.app.app_context():
@@ -278,7 +305,7 @@ class CampusSmokeTests(unittest.TestCase):
         response=self.client.get('/admin',follow_redirects=False)
         self.assertEqual(response.status_code,302)
         self.assertIn('/login',response.headers.get('Location',''))
-        self.assertIn('30 minutes d’inactivité',self.client.get('/login',follow_redirects=True).get_data(as_text=True))
+        self.assertIn('cinq minutes d’inactivité',self.client.get('/login',follow_redirects=True).get_data(as_text=True))
         with campus.app.app_context():
             self.assertEqual(campus.get_db().execute('SELECT COUNT(*) FROM login_sessions').fetchone()[0],0)
 

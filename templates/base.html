@@ -20,9 +20,9 @@
     @media(max-width:700px){.campus-live-indicator{padding:.35rem}.campus-live-indicator .live-label{display:none}}
   </style>
   <title>{% block title %}Campus Numérique — Apprendre, pratiquer, progresser{% endblock %}</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=1.5.8">
-  {% if current_user and current_user.status=='approved' %}<link rel="stylesheet" href="{{ url_for('static', filename='governance.css') }}?v=1.5.8">{% endif %}
-  {% if current_user and current_user.role=='owner' and request.endpoint in ['owner_commerce','owner_commerce_tracking'] %}<link rel="stylesheet" href="{{ url_for('static', filename='owner_hacker.css') }}?v=1.5.8">{% endif %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=1.6.1-ui">
+  {% if current_user and current_user.status=='approved' %}<link rel="stylesheet" href="{{ url_for('static', filename='governance.css') }}?v=1.6.1-ui">{% endif %}
+  {% if current_user and current_user.role=='owner' and request.endpoint in ['owner_commerce','owner_commerce_tracking'] %}<link rel="stylesheet" href="{{ url_for('static', filename='owner_hacker.css') }}?v=1.6.1-ui">{% endif %}
   <style>
     .session-checklist-form,.checklist-question,.interactive-question{border:1px solid var(--line,#dce4ef);border-radius:13px;padding:.9rem;margin:.7rem 0;min-width:0}
     .checklist-question legend,.interactive-question legend{padding:0 .35rem;font-weight:700}
@@ -539,14 +539,14 @@
   setRemaining({{ session_remaining_seconds|int }});
   async function markActivity(force=false){
     // Refresh the local countdown immediately after genuine user interaction.
-    setRemaining(1800);
+    setRemaining({{ session_ttl_seconds|int }});
     const now=Date.now();
     if(sending || (!force && now-lastSent<12000))return;
     sending=true;lastSent=now;
     try{
       const r=await fetch(activityUrl,{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json','X-CSRFToken':csrf},body:JSON.stringify({_csrf:csrf}),cache:'no-store',keepalive:true});
       if(r.status===401){window.location.replace(loginUrl);return;}
-      if(r.ok){const data=await r.json();setRemaining(data.remaining_seconds||1800);}
+      if(r.ok){const data=await r.json();setRemaining(Number.isFinite(Number(data.remaining_seconds))?Number(data.remaining_seconds):{{ session_ttl_seconds|int }});}
     }catch(_){/* The server still enforces expiry on the next protected request. */}
     finally{sending=false;}
   }
@@ -582,7 +582,7 @@
  }catch(_){const status=document.getElementById('owner-surveillance-status');if(status)status.textContent='Flux momentanément indisponible'} }
  const refreshRadarLive=()=>{if(!document.hidden)refresh()};
  window.CampusLive?.subscribe(['calls','chat','tutoring','commerce','accounts','moderation','operations','presence','notifications','learning','competitions','site'],refreshRadarLive);
- refresh();setInterval(()=>{if(!document.hidden)refresh()},30000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});
+ refresh();setInterval(()=>{if(!document.hidden)refresh()},5000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});
 })();
 </script>
 {% endif %}

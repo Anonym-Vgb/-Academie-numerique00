@@ -1,3 +1,23 @@
+# 1.6.1 — Présentation des profils tuteurs et devoirs
+
+- Refonte des cartes de l’annuaire tuteur et de la console de revue : bios et qualifications longues restent dans leur conteneur, avec affichage dépliable.
+- Refonte visuelle des cartes de devoirs, des échéances, des notes et du tableau de gestion, avec comportement mobile.
+- Fichiers de devoir/copie en tuile lisible, nom de fichier enveloppé, consignes avec aperçu et affichage complet.
+- Styles de contraste mode sombre et cache CSS actualisé.
+- Vérifications statiques des gabarits et de l’interface ; intégration réelle à tester sur Render.
+
+# 1.6.0 — Fiabilisation globale et contrôles de production
+
+- Expiration des sessions après 5 minutes d’inactivité, cohérente entre le serveur et le compte à rebours du navigateur ; une seule session active par compte est conservée.
+- Limitation des tentatives de connexion après 5 échecs sur une fenêtre de 15 minutes ; les clés de restriction sont hachées et ne stockent ni identifiant brut ni adresse IP brute.
+- Inscription Étudiant/Tuteur en statut « en attente » jusqu’à validation par le propriétaire ou un administrateur autorisé. Les demandeurs peuvent vérifier l’état avec identifiant + mot de passe, sans créer une session, et reçoivent une notification de décision.
+- Le contrôleur de fin de séance ne recherche que les créneaux échus, et un endpoint de maintenance privé optionnel permet à un ordonnanceur externe de rattraper les échéances après sommeil de Render.
+- Diagnostic propriétaire sur la durabilité des fichiers et la configuration de rattrapage ; le contrôle de santé ne révèle pas les chemins locaux ni les secrets.
+- Limites de requête différenciées par fonctionnalité : 16 Mo par défaut, 55 Mo pour les chats/médias compatibles vidéo, 155 Mo pour les médias et ressources de cours. Les plafonds restent bornés par `VAGABOND_MAX_CONTENT_LENGTH_MB` (160 Mo par défaut), et l’erreur 413 indique la limite effective de la route.
+- Contrôle de santé Render pointé vers `/health` afin de vérifier l’accès à la base et l’état du stockage, pas seulement le rendu de la page d’accueil.
+- Actualisation toutes les 5 secondes des consoles de surveillance de gestion sans rechargement complet.
+- Limite connue : Render Free ne conserve pas les fichiers sous `/tmp`. Une couche de stockage durable (disque persistant ou stockage objet) et la configuration PostgreSQL/ordonnanceur doivent être mises en place et validées en production ; elles ne peuvent pas être créées par l’archive seule.
+
 # 1.5.9 — Fin automatique, annulation et décisions immédiates du propriétaire
 
 - Annulation à tous les stades ouverts : restitution intégrale de la caisse non réglée (portefeuille ou caisse du programme actif), clôture du salon/appels, réouverture éventuelle de la demande au marché, notifications aux deux participants et audit.

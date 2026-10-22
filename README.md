@@ -1,4 +1,19 @@
-# Campus Numérique — version 1.5.9 (version de travail)
+# Campus Numérique — version 1.6.1 (ergonomie des devoirs et des profils)
+
+## Affichages et ergonomie 1.6.1
+
+- Cartes des tuteurs responsives ; biographies et qualifications longues sont enveloppées ou dépliables et restent dans leur conteneur.
+- Devoirs plus lisibles : aperçu des consignes, détails de l’échéance et du barème, copies et corrections mieux hiérarchisées.
+- Pièces jointes PDF/images affichées en tuiles avec nom enveloppé, y compris dans les séances de tutorat.
+- Améliorations des petits écrans et contraste en mode sombre. Voir `RAPPORT_Affichages_1.6.1.md`.
+
+## Fiabilisation globale 1.6.0
+
+- Sécurité des comptes : expiration après 5 minutes d’inactivité, session unique par compte et limitation des tentatives de connexion.
+- Inscription Étudiant/Tuteur en attente jusqu’à validation par le propriétaire ou un administrateur doté des droits ; suivi privé protégé par identifiant + mot de passe, sans ouvrir de session.
+- Transition de fin de séance limitée aux créneaux échus, avec un point de maintenance privé et optionnel pour les rattrapages après sommeil de l’instance.
+- Console de gestion actualisée toutes les 5 secondes, limites de requête différenciées (16 Mo standard, 55 Mo chats, 155 Mo ressources/cours, plafonnées par configuration) et diagnostic des risques de stockage éphémère.
+- Le stockage des fichiers sur Render Free reste éphémère : la durabilité des documents privés nécessite un stockage persistant externe ou un plan/service adapté.
 
 ## Cycle de séance et règlement propriétaire 1.5.9
 - Le propriétaire peut annuler une séance non clôturée à n’importe quel stade ouvert (demande en attente, séance en cours, questionnaire ou litige). Toute la caisse non réglée est rendue à l’élève, vers le portefeuille ou la caisse de son programme mensuel actif ; l’élève et le tuteur sont notifiés et l’opération est auditée.

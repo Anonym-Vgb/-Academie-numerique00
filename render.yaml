@@ -5,7 +5,7 @@ services:
     plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --worker-class gthread --workers 2 --threads 24 --timeout 120
-    healthCheckPath: /
+    healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
         value: 3.13.6
@@ -13,6 +13,12 @@ services:
         value: /tmp/vagabond_city/data
       - key: VAGABOND_DB
         value: /tmp/vagabond_city/data/vagabond_city.sqlite3
+      - key: DATABASE_URL
+        sync: false
+      - key: VAGABOND_CRON_SECRET
+        sync: false
+      - key: VAGABOND_MAX_CONTENT_LENGTH_MB
+        value: '160'
       - key: VAGABOND_UPLOADS_DIR
         value: /tmp/vagabond_city/uploads
       - key: VAGABOND_HTTPS

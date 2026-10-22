@@ -25,14 +25,48 @@ if not APP_SECRET:
     if secret_file.exists(): APP_SECRET = secret_file.read_text(encoding='utf-8').strip()
     else:
         APP_SECRET = secrets.token_urlsafe(48); secret_file.write_text(APP_SECRET, encoding='utf-8')
+# Authenticated sessions expire after five minutes without genuine user activity.
+# A live tutoring room extends activity only through its explicit page heartbeat.
+SESSION_TTL_SECONDS = 5 * 60
+try:
+    _MAX_REQUEST_MB = int(os.environ.get('VAGABOND_MAX_CONTENT_LENGTH_MB', '160'))
+except (TypeError, ValueError):
+    _MAX_REQUEST_MB = 160
+_MAX_REQUEST_MB = max(16, min(200, _MAX_REQUEST_MB))
 app = Flask(__name__)
-app.config.update(SECRET_KEY=APP_SECRET, MAX_CONTENT_LENGTH=300*1024*1024,
+app.config.update(SECRET_KEY=APP_SECRET, MAX_CONTENT_LENGTH=_MAX_REQUEST_MB*1024*1024,
                   SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax',
                   SESSION_COOKIE_NAME='vagabond_city_session', SESSION_REFRESH_EACH_REQUEST=False,
-                  PERMANENT_SESSION_LIFETIME=timedelta(seconds=1800),
+                  PERMANENT_SESSION_LIFETIME=timedelta(seconds=SESSION_TTL_SECONDS),
                   SESSION_COOKIE_SECURE=os.environ.get('VAGABOND_HTTPS', '0') == '1')
-# Authenticated sessions expire after 30 minutes without genuine user activity.
-SESSION_TTL_SECONDS = 30 * 60
+
+# Restrict ordinary requests separately from routes that genuinely accept media.
+# Flask 3.1 supports request-scoped max_content_length; setting it in the first
+# before_request hook ensures form/file parsing happens after the correct cap is set.
+_STANDARD_REQUEST_BYTES = 16 * 1024 * 1024
+_CHAT_REQUEST_BYTES = 55 * 1024 * 1024  # 50 MiB video + multipart overhead
+_COURSE_MEDIA_REQUEST_BYTES = 155 * 1024 * 1024  # 150 MiB video + multipart overhead
+_CHAT_UPLOAD_ENDPOINTS = {
+    'group_discuss', 'community_send', 'direct_chat', 'tutor_session_message_send',
+}
+_LARGE_FILE_ENDPOINTS = {
+    'upload_course_preview_video', 'upload_resource',
+}
+_MEDIUM_FILE_ENDPOINTS = {
+    'group_upload', 'workspace_detail', 'workspace_upload',
+}
+
+@app.before_request
+def apply_request_size_policy():
+    endpoint = request.endpoint or ''
+    if endpoint in _LARGE_FILE_ENDPOINTS:
+        cap = min(app.config['MAX_CONTENT_LENGTH'], _COURSE_MEDIA_REQUEST_BYTES)
+    elif endpoint in _CHAT_UPLOAD_ENDPOINTS or endpoint in _MEDIUM_FILE_ENDPOINTS:
+        cap = min(app.config['MAX_CONTENT_LENGTH'], _CHAT_REQUEST_BYTES)
+    else:
+        cap = min(app.config['MAX_CONTENT_LENGTH'], _STANDARD_REQUEST_BYTES)
+    request.max_content_length = cap
+    return None
 # Send push requests away from the page request path so broadcast notifications do not block the UI.
 _PUSH_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix='vagabond-push')
 _CHAT_RETENTION_LAST_CHECK = 0.0
@@ -223,6 +257,9 @@ def init_db():
     CREATE TABLE IF NOT EXISTS login_sessions(
       user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
       session_id TEXT NOT NULL, started_at REAL NOT NULL, last_activity_at REAL NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS login_attempt_limits(
+      attempt_key TEXT PRIMARY KEY, failed_attempts INTEGER NOT NULL DEFAULT 0,
+      window_started_at TEXT NOT NULL, blocked_until TEXT DEFAULT '', updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS owner_pin_attempts(
       ip_hash TEXT PRIMARY KEY, failed_attempts INTEGER NOT NULL DEFAULT 0,
       window_started_at TEXT NOT NULL, blocked_until TEXT, updated_at TEXT NOT NULL);
@@ -1205,6 +1242,16 @@ def csrf_token():
     return session['_csrf']
 
 
+def _maintenance_request_authorized():
+    # External scheduler authentication; this secret must never be logged or returned.
+    secret = os.environ.get('VAGABOND_CRON_SECRET', '').strip()
+    if len(secret) < 32:
+        return False
+    supplied = request.headers.get('Authorization', '')
+    expected = 'Bearer ' + secret
+    return len(supplied) == len(expected) and secrets.compare_digest(supplied, expected)
+
+
 def shared_media_url(asset_id, download=False):
     """Build a protected media URL that carries this tab's auth marker."""
     values = {'asset_id': int(asset_id), 'tab_session': session.get('auth_tab_session', '')}
@@ -1429,8 +1476,8 @@ def _run_chat_retention_cleanup(*, force=False):
 
 @app.before_request
 def scheduled_chat_retention_cleanup():
-    """Request-triggered fallback in case a background worker has not run yet."""
-    if request.endpoint in {'static', 'service_worker', 'health'} or request.path.startswith('/static/'):
+    # The private maintenance endpoint performs its own forced pass.
+    if request.endpoint in {'static', 'service_worker', 'health', 'internal_maintenance'} or request.path.startswith('/static/'):
         return None
     _run_chat_retention_cleanup(force=False)
     return None
@@ -1439,29 +1486,46 @@ def scheduled_chat_retention_cleanup():
 _SESSION_LIFECYCLE_LAST_CHECK = 0.0
 _SESSION_LIFECYCLE_CHECK_LOCK = threading.Lock()
 
+
+def _process_due_tutor_sessions(max_sessions=100):
+    # Process a bounded batch of expired live sessions. Conditional updates in
+    # refresh_session_lifecycle ensure that overlapping workers cannot transition twice.
+    c=get_db()
+    limit=max(1,min(500,int(max_sessions or 100)))
+    stamp=now()
+    due=c.execute("SELECT id FROM tutor_sessions WHERE (status='in_progress' AND pedagogical_stage='live' AND COALESCE(lesson_ends_at,'')<>'' AND lesson_ends_at<=?) OR (pedagogical_stage IN ('assessment','review') AND COALESCE(student_room_expires_at,'')<>'' AND student_room_expires_at<=?) ORDER BY COALESCE(lesson_ends_at,student_room_expires_at),id LIMIT ?",(stamp,stamp,limit)).fetchall()
+    transitioned=0
+    try:
+        for item in due:
+            before=c.execute('SELECT status,pedagogical_stage FROM tutor_sessions WHERE id=?',(int(item['id']),)).fetchone()
+            updated=refresh_session_lifecycle(c,int(item['id']))
+            if before and before['status']=='in_progress' and before['pedagogical_stage']=='live' and updated and updated['status']=='awaiting_confirmation':
+                transitioned+=1
+        if due: c.commit()
+        return {'checked':len(due),'transitioned':transitioned}
+    except Exception:
+        c.rollback()
+        raise
+
+
 @app.before_request
 def scheduled_tutor_session_lifecycle():
-    """Request-triggered fallback: automatically close due live sessions every few seconds."""
+    # Fast fallback for ordinary visits; never scan future active sessions.
     global _SESSION_LIFECYCLE_LAST_CHECK
-    if request.endpoint in {'static','service_worker','health'} or request.path.startswith('/static/'):
+    if request.endpoint in {'static','service_worker','health','internal_maintenance'} or request.path.startswith('/static/'):
         return None
     current=time.monotonic()
     with _SESSION_LIFECYCLE_CHECK_LOCK:
         if current-_SESSION_LIFECYCLE_LAST_CHECK < 5:
             return None
         _SESSION_LIFECYCLE_LAST_CHECK=current
-    c=None
     try:
-        c=get_db()
-        due=c.execute("SELECT id FROM tutor_sessions WHERE status='in_progress' AND pedagogical_stage='live' AND COALESCE(lesson_ends_at,'')<>'' ORDER BY lesson_ends_at LIMIT 100").fetchall()
-        for item in due:
-            refresh_session_lifecycle(c,int(item['id']))
-        if due:
-            c.commit()
+        result=_process_due_tutor_sessions(100)
+        if result['checked']:
+            app.logger.info('Échéances tutorat vérifiées : %s dossiers, %s transitions.',result['checked'],result['transitioned'])
     except Exception as exc:
-        if c is not None:
-            try: c.rollback()
-            except Exception: pass
+        try: get_db().rollback()
+        except Exception: pass
         app.logger.warning('Vérification automatique des échéances de séances impossible (%s)',type(exc).__name__)
     return None
 
@@ -1483,7 +1547,7 @@ def load_user_and_check_csrf():
         except (TypeError, ValueError):
             expired = True
         if active and expired:
-            invalid_reason = 'Ta session a expiré après 30 minutes d’inactivité. Reconnecte-toi.'
+            invalid_reason = 'Ta session a expiré après cinq minutes d’inactivité. Reconnecte-toi.'
             get_db().execute('DELETE FROM login_sessions WHERE user_id=? AND session_id=?',
                              (auth_user_id, active['session_id']))
             get_db().commit()
@@ -1566,6 +1630,10 @@ def load_user_and_check_csrf():
         if request.is_json:
             candidates.append((request.get_json(silent=True) or {}).get('_csrf',''))
         valid = bool(expected) and any(token and secrets.compare_digest(str(token), str(expected)) for token in candidates)
+        if request.endpoint == 'internal_maintenance':
+            valid = _maintenance_request_authorized()
+            if not valid:
+                abort(404)
         if not valid:
             message = 'Jeton de sécurité invalide. Recharge la page puis réessaie.'
             if request.is_json or request.accept_mimetypes.best == 'application/json' or request.headers.get('X-Requested-With') == 'XMLHttpRequest':
@@ -2411,7 +2479,7 @@ def inject_globals():
     active_disciplinary_cases = bool(user and user['status']=='approved' and get_db().execute("SELECT 1 FROM disciplinary_cases WHERE user_id=? AND status IN ('summoned','responded') LIMIT 1",(user['id'],)).fetchone())
     first_visit = bool(user and user['status']=='approved' and not user['onboarding_completed_at'] and request.endpoint != 'onboarding_guide')
     remaining = max(0, int(SESSION_TTL_SECONDS - (time.time() - float(session.get('auth_last_activity_at', session.get('auth_started_at', time.time())))))) if user and session.get('auth_started_at') is not None else None
-    return {'current_user': user, 'current_year': datetime.now().year, 'unread_notifications': unread, 'unread_messages': unread_messages, 'onboarding_guide': guide, 'show_onboarding': first_visit, 'session_remaining_seconds': remaining, 'active_disciplinary_cases': active_disciplinary_cases, 'commercial_mode': setting_int('commercial_mode',0)==1, 'token_price_fcfa': setting_int('token_price_fcfa',100), 'orange_money_number': setting_value('orange_money_number','54513398'), 'student_exchange_fee_percent': setting_value('student_exchange_fee_percent','0'), 'tutor_exchange_fee_percent': setting_value('tutor_exchange_fee_percent','5'), 'tutor_session_evaluation_min_questions': setting_int('tutor_session_evaluation_min_questions',5), 'tutor_session_homework_min_questions': setting_int('tutor_session_homework_min_questions',10)}
+    return {'current_user': user, 'current_year': datetime.now().year, 'unread_notifications': unread, 'unread_messages': unread_messages, 'onboarding_guide': guide, 'show_onboarding': first_visit, 'session_remaining_seconds': remaining, 'session_ttl_seconds': SESSION_TTL_SECONDS, 'active_disciplinary_cases': active_disciplinary_cases, 'commercial_mode': setting_int('commercial_mode',0)==1, 'token_price_fcfa': setting_int('token_price_fcfa',100), 'orange_money_number': setting_value('orange_money_number','54513398'), 'student_exchange_fee_percent': setting_value('student_exchange_fee_percent','0'), 'tutor_exchange_fee_percent': setting_value('tutor_exchange_fee_percent','5'), 'tutor_session_evaluation_min_questions': setting_int('tutor_session_evaluation_min_questions',5), 'tutor_session_homework_min_questions': setting_int('tutor_session_homework_min_questions',10)}
 
 def login_required(fn):
     @wraps(fn)
@@ -2655,46 +2723,123 @@ def register():
                     # The admission bot only accepts the two public roles requested by the owner.
                     # No email/identity verification is implied: the public status remains minimal.
                     role='owner' if wants_owner else requested
-                    status='approved' if wants_owner or requested in ('learner','teacher') else 'pending'
-                    approved_at=now() if status=='approved' else None
+                    status='approved' if wants_owner else 'pending'
+                    approved_at=now() if wants_owner else None
                     cur=c.execute('INSERT INTO users(username,display_name,password_hash,requested_role,role,status,created_at,approved_at) VALUES(?,?,?,?,?,?,?,?)',
                         (username,display,generate_password_hash(password),'learner' if wants_owner else requested,role,status,now(),approved_at))
                     uid=cur.lastrowid
                     if not wants_owner:
-                        log_action('admission_bot_approved','user',uid,f'role={requested}; règles de formulaire valides')
-                        create_notification(c,uid,'bot_action','Bot Campus : compte créé',
-                            f"J’ai traité ton inscription comme {ROLES.get(requested, requested)}. Tu peux maintenant te connecter avec tes identifiants.",
-                            url_for('login'),f'admission-result:{uid}')
-                        notify_owner_action(c, f'admission-bot:{uid}', 'Bot Campus : inscription traitée',
-                            f"Le bot a créé le compte de {display} (@{username}) comme {ROLES.get(requested, requested)}. Le compte peut maintenant se connecter.",
-                            url_for('admin') + '#inscriptions')
-                    log_action('account_registered','user',uid,'Création propriétaire par case + PIN' if wants_owner else f'Inscription traitée par assistant d’admission : {requested}')
+                        log_action('account_registration_pending','user',uid,f'role={requested}; décision de validation requise')
+                        create_notification(c,uid,'registration_received','Bot Campus : demande reçue',
+                            f"Ta demande de compte {ROLES.get(requested, requested)} a été enregistrée. L’accès au campus sera ouvert après validation par le propriétaire ou un administrateur autorisé. Tu peux suivre l’état de la demande avec ton identifiant et ton mot de passe, sans ouvrir de session.",
+                            url_for('track_registration'),f'registration-received:{uid}')
+                        # Mandatory account-approval alerts are not suppressed by the optional Bot Campus notification toggle.
+                        owner=c.execute("SELECT id FROM users WHERE role='owner' AND status='approved' ORDER BY id LIMIT 1").fetchone()
+                        if owner:
+                            create_notification(c,owner['id'],'approval_required','Bot Campus : nouvelle demande de compte à valider',
+                                f"Une demande {ROLES.get(requested, requested)} de {display} (@{username}) attend une décision.",
+                                url_for('admin') + '#inscriptions',f'registration-pending:{uid}:owner')
+                        reviewers=c.execute("SELECT id,role FROM users WHERE role='admin' AND status='approved' ORDER BY id").fetchall()
+                        for reviewer in reviewers:
+                            if admin_has_permission('approve_accounts', reviewer) or admin_has_permission('reject_accounts', reviewer):
+                                create_notification(c,reviewer['id'],'approval_required','Nouvelle inscription à examiner',
+                                    f"La demande {ROLES.get(requested, requested)} de {display} (@{username}) attend une décision.",
+                                    url_for('admin') + '#inscriptions',f'registration-pending:{uid}:admin:{int(reviewer["id"])}' )
+                    log_action('account_registered','user',uid,'Création propriétaire par case + PIN' if wants_owner else f'Demande de compte en attente de validation : {requested}')
                     c.commit()
                     if wants_owner:
                         _clear_owner_pin_failures(c)
+                        pending_count=c.execute("SELECT COUNT(*) FROM users WHERE status='pending' AND requested_role IN ('learner','teacher')").fetchone()[0]
+                        if pending_count:
+                            create_notification(c,uid,'approval_required','Bot Campus : demandes d’inscription en attente',
+                                f'{pending_count} demande(s) Étudiant/Tuteur attend(ent) une décision dans la console de gestion.',
+                                url_for('admin') + '#inscriptions','registration-pending-owner-bootstrap')
                         seed_starter_content(uid)
                         activate_login_session(uid, request.form.get('tab_nonce')); log_action('login','user',uid,'Connexion initiale du propriétaire; onglet unique'); get_db().commit(); flash('Ton compte propriétaire est prêt. Protège soigneusement tes identifiants.', 'success'); return redirect(_with_tab_token(url_for('dashboard'), session.get('auth_tab_session','')))
-                    flash('L’assistant d’admission a accepté ta demande comme '+ROLES.get(requested, requested)+'. Tu peux consulter ce statut sans ouvrir de session, puis te connecter séparément.', 'success')
+                    flash('Ta demande a été enregistrée. Elle doit être validée avant que tu puisses accéder au campus.', 'success')
                     return redirect(url_for('track_registration', username=username))
             except sqlite3.IntegrityError:
                 c.rollback(); flash('Pour votre sécurité, cet identifiant est déjà utilisé. Choisis un autre identifiant pour créer ton compte.', 'danger')
     owner_exists=c.execute("SELECT 1 FROM users WHERE role='owner' LIMIT 1").fetchone() is not None
     return render_template('auth.html', mode='register', owner_available=(not owner_exists), owner_pin_configured=owner_registration_pin_ready())
 
+def _login_attempt_key(username):
+    material = APP_SECRET + '|login-attempt|' + (request.remote_addr or 'unknown') + '|' + str(username or '').strip().casefold()
+    return hashlib.sha256(material.encode('utf-8')).hexdigest()
+
+
+def _login_blocked_seconds(c, attempt_key):
+    row = c.execute('SELECT window_started_at,blocked_until FROM login_attempt_limits WHERE attempt_key=?', (attempt_key,)).fetchone()
+    if not row:
+        return 0
+    current = datetime.now(timezone.utc)
+    try:
+        blocked = datetime.fromisoformat(row['blocked_until']) if row['blocked_until'] else None
+        started = datetime.fromisoformat(row['window_started_at'])
+    except (TypeError, ValueError):
+        c.execute('DELETE FROM login_attempt_limits WHERE attempt_key=?', (attempt_key,))
+        c.commit()
+        return 0
+    if blocked and blocked > current:
+        return max(1, int((blocked-current).total_seconds()))
+    if current-started >= timedelta(minutes=15):
+        c.execute('DELETE FROM login_attempt_limits WHERE attempt_key=?', (attempt_key,))
+        c.commit()
+    return 0
+
+
+def _record_login_failure(c, attempt_key):
+    current = datetime.now(timezone.utc)
+    row = c.execute('SELECT failed_attempts,window_started_at FROM login_attempt_limits WHERE attempt_key=?', (attempt_key,)).fetchone()
+    if row:
+        try:
+            started = datetime.fromisoformat(row['window_started_at'])
+        except (TypeError, ValueError):
+            started = current
+        failures = int(row['failed_attempts']) + 1 if current-started < timedelta(minutes=15) else 1
+        if failures == 1:
+            started = current
+    else:
+        started, failures = current, 1
+    blocked_until = (current + timedelta(minutes=15)).isoformat(timespec='seconds') if failures >= 5 else ''
+    c.execute('INSERT INTO login_attempt_limits(attempt_key,failed_attempts,window_started_at,blocked_until,updated_at) VALUES(?,?,?,?,?) '
+              'ON CONFLICT(attempt_key) DO UPDATE SET failed_attempts=excluded.failed_attempts,window_started_at=excluded.window_started_at,blocked_until=excluded.blocked_until,updated_at=excluded.updated_at',
+              (attempt_key, failures, started.isoformat(timespec='seconds'), blocked_until, current.isoformat(timespec='seconds')))
+    c.commit()
+
+
+def _clear_login_failures(c, attempt_key):
+    c.execute('DELETE FROM login_attempt_limits WHERE attempt_key=?', (attempt_key,))
+    c.commit()
+
+
 @app.route('/login', methods=['GET','POST'])
 def login():
     if request.method=='POST':
         username=request.form.get('username','').strip().lower(); password=request.form.get('password','')
-        user=get_db().execute('SELECT * FROM users WHERE username=?',(username,)).fetchone()
+        c=get_db(); attempt_key=_login_attempt_key(username); retry_after=_login_blocked_seconds(c,attempt_key)
+        if retry_after:
+            flash('Trop de tentatives de connexion. Réessaie après la période de sécurité.', 'warning')
+            response=make_response(render_template('auth.html', mode='login'),429)
+            response.headers['Retry-After']=str(retry_after)
+            response.headers['Cache-Control']='no-store'
+            return response
+        user=c.execute('SELECT * FROM users WHERE username=?',(username,)).fetchone()
         if not user or not check_password_hash(user['password_hash'],password):
-            log_action('login_failed','user',user['id'] if user else None,'Identifiant non communiqué dans le journal')
+            log_action('login_failed','user',user['id'] if user else None,'Échec de connexion; identifiant non enregistré dans le journal')
+            _record_login_failure(c,attempt_key)
             flash('Identifiant ou mot de passe incorrect.', 'danger')
-        elif user['status']=='suspended': flash('Ce compte est suspendu. Contacte le propriétaire.', 'danger')
-        elif user['status']!='approved': flash('Ton compte attend encore l’approbation du propriétaire.', 'warning')
+        elif user['status']=='suspended':
+            _clear_login_failures(c,attempt_key)
+            flash('Ce compte est suspendu. Contacte le propriétaire.', 'danger')
+        elif user['status']!='approved':
+            _clear_login_failures(c,attempt_key)
+            flash('Ton compte attend encore l’approbation du propriétaire. Tu peux consulter ton statut séparément.', 'warning')
         else:
+            _clear_login_failures(c,attempt_key)
             active_sid = activate_login_session(user['id'], request.form.get('tab_nonce'))
             if not active_sid:
-                flash('Ce compte est déjà actif sur un autre appareil ou navigateur. La première session est conservée. Déconnecte-toi depuis l’appareil déjà connecté ou attends 30 minutes d’inactivité avant de réessayer.', 'warning')
+                flash('Ce compte est déjà actif sur un autre appareil ou navigateur. La première session est conservée. Déconnecte-toi depuis l’appareil déjà connecté ou attends cinq minutes d’inactivité avant de réessayer.', 'warning')
                 return render_template('auth.html', mode='login'), 409
             get_db().execute('UPDATE users SET last_login_at=? WHERE id=?',(now(),user['id']))
             log_action('login','user',user['id'],'Connexion réussie; session unique par compte, session active non remplacée')
@@ -2719,7 +2864,7 @@ def _status_check_ip_key():
 
 @app.route('/suivi-inscription', methods=['GET','POST'])
 def track_registration():
-    """Public status lookup by identifier only; never creates a login session."""
+    # This endpoint checks a registration request, but never creates an authenticated session.
     application=None
     identifier=request.args.get('username','').strip().lower() if request.method=='GET' else request.form.get('username','').strip().lower()
     if request.method=='POST':
@@ -2732,19 +2877,19 @@ def track_registration():
             start=window if current-window<timedelta(minutes=15) else current
         else: count,start=1,current
         c.execute('INSERT INTO registration_status_checks(ip_hash,request_count,window_started_at,updated_at) VALUES(?,?,?,?) ON CONFLICT(ip_hash) DO UPDATE SET request_count=excluded.request_count,window_started_at=excluded.window_started_at,updated_at=excluded.updated_at',(ip_key,count,start.isoformat(timespec='seconds'),now())); c.commit()
+        password=request.form.get('password','')
         if count>10:
             flash('Trop de vérifications depuis cette connexion. Réessaie dans 15 minutes.','warning')
-        elif 3<=len(identifier)<=32 and identifier.replace('_','').replace('-','').isalnum():
-            user=c.execute('SELECT username,requested_role,status,created_at,approved_at,role FROM users WHERE username=?',(identifier,)).fetchone()
-            # Never disclose the existence/status of owner and administrator accounts.
-            if user and user['role'] not in ('owner','admin') and user['requested_role'] in ('learner','teacher'):
+        elif 3<=len(identifier)<=32 and identifier.replace('_','').replace('-','').isalnum() and password:
+            user=c.execute('SELECT username,password_hash,requested_role,status,created_at,approved_at,role FROM users WHERE username=?',(identifier,)).fetchone()
+            if user and user['role'] not in ('owner','admin') and user['requested_role'] in ('learner','teacher') and check_password_hash(user['password_hash'],password):
                 application={'username':user['username'],'role_label':ROLES.get(user['requested_role'],user['requested_role']),'status':user['status'],'created_at':user['created_at'],'approved_at':user['approved_at']}
             else:
-                flash('Aucune demande Étudiant/Tuteur ne correspond à cet identifiant. Vérifie l’orthographe.', 'info')
+                flash('Impossible de vérifier cette demande. Vérifie l’identifiant et le mot de passe.', 'warning')
         else:
-            flash('Saisis un identifiant valide de 3 à 32 caractères.','warning')
+            flash('Saisis ton identifiant et ton mot de passe d’inscription.','warning')
     elif identifier:
-        # A landing-page link may prefill the field, but GET never reveals the status.
+        # A landing-page link can prefill the identifier, but GET never reveals application status.
         pass
     return render_template('registration_tracking.html', application=application, prefill_username=identifier)
 
@@ -3542,6 +3687,7 @@ def redeem_course(course_id):
 def public_profile(user_id):
     c=get_db(); user=c.execute("SELECT id,username,display_name,role,status,created_at FROM users WHERE id=? AND status='approved'",(user_id,)).fetchone()
     if not user: abort(404)
+    tutor_details = c.execute("SELECT headline,subjects,bio,qualifications FROM tutor_profiles WHERE user_id=? AND status='approved'",(user_id,)).fetchone() if user['role'] in ('teacher','owner','admin') else None
     xp=c.execute('SELECT COALESCE(SUM(amount),0) FROM xp_ledger WHERE user_id=?',(user_id,)).fetchone()[0]
     level=1+int(max(0,xp)//100)
     badges=c.execute('SELECT badge_code,label,description,awarded_at FROM user_badges WHERE user_id=? ORDER BY awarded_at',(user_id,)).fetchall()
@@ -3563,7 +3709,7 @@ def public_profile(user_id):
     shop_items=c.execute('SELECT o.perk_code,o.purchased_at,s.name FROM owned_perks o LEFT JOIN shop_catalog s ON s.code=o.perk_code WHERE o.user_id=? ORDER BY o.purchased_at DESC',(user_id,)).fetchall()
     builtin={'scholar_badge':'Badge Érudit','profile_frame':'Cadre de profil','challenge_title':'Titre Stratège'}
     shop_perks=[{'code':item['perk_code'],'label':item['name'] or builtin.get(item['perk_code'],item['perk_code']),'purchased_at':item['purchased_at']} for item in shop_items]
-    return render_template('profile.html',profile=user,xp=xp,level=level,badges=badges,interests=interests,rating=rating,shop_perks=shop_perks)
+    return render_template('profile.html',profile=user,tutor_details=tutor_details,xp=xp,level=level,badges=badges,interests=interests,rating=rating,shop_perks=shop_perks)
 
 def award_profile_badge(user_id,code,label,description):
     c=get_db(); c.execute('INSERT OR IGNORE INTO user_badges(user_id,badge_code,label,description,awarded_at) VALUES(?,?,?,?,?)',(user_id,code,label,description,now()))
@@ -3839,7 +3985,10 @@ def approve_user(user_id):
     if u['requested_role']=='admin' and g.user['role']!='owner':
         abort(403, 'Seul le propriétaire peut approuver la nomination d’un administrateur.')
     role=u['requested_role'] if u['requested_role'] in ('admin','teacher','learner') else 'learner'
-    c.execute("UPDATE users SET role=?,status='approved',approved_at=? WHERE id=? AND status='pending'",(role,now(),user_id))
+    changed=c.execute("UPDATE users SET role=?,status='approved',approved_at=? WHERE id=? AND status='pending'",(role,now(),user_id))
+    if changed.rowcount != 1:
+        c.rollback(); flash('La demande a changé d’état. Recharge la liste avant de décider.','warning'); return redirect(url_for('admin'))
+    create_notification(c,user_id,'account_approved','Compte validé','Ta demande de compte a été validée. Tu peux maintenant te connecter.',url_for('login'),f'account-approved:{user_id}')
     log_action('user_approved','user',user_id,f'role={role}'); c.commit(); flash('Compte approuvé.', 'success'); return redirect(url_for('admin'))
 
 @app.route('/admin/users/<int:user_id>/reject', methods=['POST'])
@@ -3848,7 +3997,11 @@ def reject_user(user_id):
     c=get_db(); u=c.execute('SELECT * FROM users WHERE id=?',(user_id,)).fetchone()
     if not u or u['role']=='owner': abort(404)
     if u['requested_role']=='admin' and g.user['role']!='owner': abort(403, 'Seul le propriétaire peut décider d’une demande de rôle administrateur.')
-    c.execute("UPDATE users SET status='rejected' WHERE id=?",(user_id,)); log_action('user_rejected','user',user_id,''); c.commit(); flash('Demande refusée.', 'info'); return redirect(url_for('admin'))
+    changed=c.execute("UPDATE users SET status='rejected' WHERE id=? AND status='pending'",(user_id,))
+    if changed.rowcount != 1:
+        c.rollback(); flash('Seule une demande en attente peut être refusée.','warning'); return redirect(url_for('admin'))
+    create_notification(c,user_id,'account_rejected','Demande non validée','Ta demande de compte n’a pas été validée. Contacte le campus si tu souhaites comprendre cette décision.',url_for('track_registration'),f'account-rejected:{user_id}')
+    log_action('user_rejected','user',user_id,''); c.commit(); flash('Demande refusée.', 'info'); return redirect(url_for('admin'))
 
 @app.route('/admin/users/<int:user_id>/role', methods=['POST'])
 @admin_permission_required('manage_users')
@@ -3945,14 +4098,63 @@ def backup_database():
     log_action('database_backup_created','backup',None,filename); source.commit()
     return send_file(destination,as_attachment=True,download_name=filename)
 
+def _storage_durability_status():
+    # Do not expose actual filesystem paths in health responses or diagnostic details.
+    declared=os.environ.get('VAGABOND_STORAGE_DURABLE','').strip().lower() in {'1','true','yes','on'}
+    hosted=bool(os.environ.get('RENDER_SERVICE_ID')) or os.environ.get('RENDER','').strip().lower() in {'1','true','yes'}
+    tmp_root=os.path.realpath('/tmp')
+    temporary=False
+    for path in (DATA,UPLOADS,PRIVATE_UPLOADS):
+        try:
+            resolved=os.path.realpath(str(path))
+            if resolved==tmp_root or resolved.startswith(tmp_root+os.sep):
+                temporary=True
+                break
+        except (OSError,TypeError):
+            temporary=True
+            break
+    # A declaration must never override a path that is known to be ephemeral.
+    if temporary:
+        return {'durable':False,'state':'ephemeral_or_unverified','detail':'Le stockage des fichiers est temporaire. Sur Render Free, les fichiers placés dans /tmp peuvent disparaître lors d’un redéploiement ou d’un remplacement d’instance. Déplacer les copies, justificatifs, médias privés et sauvegardes vers un stockage durable avant exploitation réelle.'}
+    if declared:
+        return {'durable':True,'state':'declared_durable','detail':'La configuration déclare un stockage durable. Vérifie que base, médias, documents privés et sauvegardes sont effectivement persistants et restaurables.'}
+    if hosted:
+        return {'durable':False,'state':'unverified_hosted_storage','detail':'Le stockage hébergé n’a pas été déclaré persistant. Vérifie le type de disque, les sauvegardes et la procédure de restauration avant exploitation réelle.'}
+    return {'durable':True,'state':'local_storage','detail':'Stockage local détecté ; une sauvegarde externe et un test de restauration restent nécessaires.'}
+
+
 @app.route('/health')
 def health():
-    # Minimal liveness check; does not disclose users, paths, versions or database content.
+    # Public, minimal health check: never disclose paths, user details or secrets.
     try:
         get_db().execute('SELECT 1').fetchone()
-        return {'status':'ok','database':'postgresql' if using_postgres() else 'sqlite'},200
-    except sqlite3.Error:
+        storage=_storage_durability_status()
+        return {'status':'ok','database':'postgresql' if using_postgres() else 'sqlite',
+                'file_storage':storage['state'],
+                'scheduled_maintenance_configured':len(os.environ.get('VAGABOND_CRON_SECRET','').strip())>=32},200
+    except Exception as exc:
+        app.logger.warning('Health check indisponible (%s)',type(exc).__name__)
         return {'status':'unavailable'},503
+
+
+@app.route('/internal/maintenance',methods=['POST'])
+def internal_maintenance():
+    # Disabled by default; invoke with Authorization: Bearer <VAGABOND_CRON_SECRET>.
+    if not _maintenance_request_authorized():
+        abort(404)
+    try:
+        lifecycle=_process_due_tutor_sessions(500)
+        cleanup=_run_chat_retention_cleanup(force=True)
+        response=jsonify({'ok':True,'sessions_checked':lifecycle['checked'],
+                          'sessions_transitioned':lifecycle['transitioned'],
+                          'chat_cleanup_ran':cleanup is not None,'generated_at':now()})
+        response.headers['Cache-Control']='no-store, private, max-age=0'
+        return response,200
+    except Exception as exc:
+        try: get_db().rollback()
+        except Exception: pass
+        app.logger.warning('Maintenance planifiée échouée (%s)',type(exc).__name__)
+        return jsonify({'ok':False,'error':'Maintenance temporairement indisponible.'}),503
 
 
 def award_xp(user_id, amount, reason, ref_type, ref_id):
@@ -5788,7 +5990,10 @@ def forbidden(e): return render_template('error.html',code=403,message='Tu n’a
 @app.errorhandler(404)
 def not_found(e): return render_template('error.html',code=404,message='Cette page est introuvable ou n’est pas accessible.'),404
 @app.errorhandler(413)
-def too_large(e): return render_template('error.html',code=413,message='Fichier trop volumineux (limite applicative : 300 Mo ; l’hébergeur peut imposer une limite inférieure).'),413
+def too_large(e):
+    cap = getattr(request, 'max_content_length', None) or app.config.get('MAX_CONTENT_LENGTH') or (_MAX_REQUEST_MB * 1024 * 1024)
+    cap_mb = max(1, int(cap / (1024 * 1024)))
+    return render_template('error.html', code=413, message=f'Requête ou fichier trop volumineux (limite pour cette fonctionnalité : environ {cap_mb} Mo ; l’hébergeur peut imposer une limite inférieure).'), 413
 
 # --- Actualités publiques et annonces du campus ---
 _NEWS_CACHE = {'fetched_at': 0.0, 'items': []}
@@ -6265,6 +6470,10 @@ def owner_system_check():
         except sqlite3.Error as exc:
             # The owner sees the precise failing module/column, not credentials.
             checks.append({'label':label,'ok':False,'detail':f'{type(exc).__name__}: {str(exc)[:200]}'})
+    storage=_storage_durability_status()
+    checks.append({'label':'Durabilité des fichiers privés et médias','ok':storage['durable'],'detail':storage['detail']})
+    cron_ready=len(os.environ.get('VAGABOND_CRON_SECRET','').strip())>=32
+    checks.append({'label':'Rattrapage planifié des séances','ok':cron_ready,'detail':'Le secret du point de maintenance est configuré ; il reste à vérifier l’appel d’un ordonnanceur externe.' if cron_ready else 'Aucun secret de maintenance fort configuré : les séances échues sont rattrapées à la prochaine requête ou au réveil de l’instance.'})
     try:
         c.execute('SELECT 1').fetchone(); connection_ok=True; connection_detail='Connexion DB active'
     except sqlite3.Error as exc:
@@ -8766,19 +8975,15 @@ if os.environ.get('CAMPUS_DISABLE_CHAT_RETENTION_WORKER', '').strip().lower() no
 
 
 def _session_lifecycle_worker_loop():
-    """Poll due tutoring sessions while the web process is alive; request hooks remain the fallback."""
+    """Poll only due tutoring sessions while the web process is alive."""
     while True:
         time.sleep(5)
         try:
-            # A request context is used because the existing audit helper records request metadata.
-            # No authenticated identity or user-provided values are attached to this internal run.
+            # Internal context supplies URL/audit helpers but no authenticated identity.
             with app.test_request_context('/_internal/session-lifecycle'):
-                c=get_db()
-                active=c.execute("SELECT id FROM tutor_sessions WHERE status='in_progress' AND pedagogical_stage='live' AND COALESCE(lesson_ends_at,'')<>'' ORDER BY lesson_ends_at LIMIT 100").fetchall()
-                for item in active:
-                    refresh_session_lifecycle(c,int(item['id']))
-                if active:
-                    c.commit()
+                result=_process_due_tutor_sessions(100)
+                if result['checked']:
+                    app.logger.info('Worker d’échéances : %s dossiers, %s transitions.',result['checked'],result['transitioned'])
         except Exception as exc:
             app.logger.warning('Worker de fin automatique des séances en échec (%s)',type(exc).__name__)
 
