@@ -726,6 +726,37 @@ def init_db():
         'owner_override_reason': "TEXT NOT NULL DEFAULT ''"
     }.items():
         if col not in session_columns: conn.execute(f'ALTER TABLE tutor_sessions ADD COLUMN {col} {definition}')
+    # Session assessment uploads, tutor grading, owner-visible settlement audit and private checklists.
+    assessment_item_columns={row[1] for row in conn.execute('PRAGMA table_info(tutor_session_assessment_items)').fetchall()}
+    for col,definition in {
+        'attachment_stored': "TEXT NOT NULL DEFAULT ''", 'attachment_original': "TEXT NOT NULL DEFAULT ''",
+        'attachment_mime': "TEXT NOT NULL DEFAULT ''", 'attachment_size': 'INTEGER NOT NULL DEFAULT 0'
+    }.items():
+        if col not in assessment_item_columns: conn.execute(f'ALTER TABLE tutor_session_assessment_items ADD COLUMN {col} {definition}')
+    submission_columns={row[1] for row in conn.execute('PRAGMA table_info(tutor_session_assessment_item_submissions)').fetchall()}
+    for col,definition in {
+        'attachment_stored': "TEXT NOT NULL DEFAULT ''", 'attachment_original': "TEXT NOT NULL DEFAULT ''",
+        'attachment_mime': "TEXT NOT NULL DEFAULT ''", 'attachment_size': 'INTEGER NOT NULL DEFAULT 0',
+        'score': 'REAL', 'feedback': "TEXT NOT NULL DEFAULT ''", 'graded_by': 'INTEGER', 'graded_at': "TEXT NOT NULL DEFAULT ''"
+    }.items():
+        if col not in submission_columns: conn.execute(f'ALTER TABLE tutor_session_assessment_item_submissions ADD COLUMN {col} {definition}')
+    # Empty checklist_flow marks sessions created before this workflow; new sessions use the private paired checklist.
+    session_columns={row[1] for row in conn.execute('PRAGMA table_info(tutor_sessions)').fetchall()}
+    for col,definition in {
+        'checklist_flow': "TEXT NOT NULL DEFAULT 'legacy'", 'tutor_payout_tokens': 'INTEGER NOT NULL DEFAULT 0',
+        'student_refund_tokens': 'INTEGER NOT NULL DEFAULT 0', 'settlement_ratio': 'REAL NOT NULL DEFAULT 0'
+    }.items():
+        if col not in session_columns: conn.execute(f'ALTER TABLE tutor_sessions ADD COLUMN {col} {definition}')
+    conn.execute('''CREATE TABLE IF NOT EXISTS tutor_session_checklist_answers(
+        session_id INTEGER NOT NULL REFERENCES tutor_sessions(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        criterion_key TEXT NOT NULL, answer INTEGER NOT NULL CHECK(answer IN (0,1)), answered_at TEXT NOT NULL,
+        PRIMARY KEY(session_id,user_id,criterion_key))''')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_session_checklist_user ON tutor_session_checklist_answers(session_id,user_id)')
+    conn.executemany('INSERT OR IGNORE INTO app_settings(key,value) VALUES(?,?)', [
+        ('tutor_session_homework_missing_weight_percent','60'),
+        ('tutor_session_partial_minimum_percent','0'),
+    ])
     # Individual session requests preserve the student's own acceptance criteria.
     request_columns={row[1] for row in conn.execute('PRAGMA table_info(student_tutor_requests)').fetchall()}
     for col,definition in {
@@ -1139,10 +1170,10 @@ def create_notification(c, user_id, kind, title, body='', target_url='/', event_
     target_url = target_url if isinstance(target_url, str) and target_url.startswith('/') and not target_url.startswith('//') else '/notifications'
     if event_key:
         cur = c.execute('INSERT OR IGNORE INTO notifications(user_id,kind,title,body,target_url,created_at,event_key) VALUES(?,?,?,?,?,?,?)',
-                  (user_id,kind[:60],title[:180],body[:600],target_url,now(),event_key[:180]))
+                  (user_id,kind[:60],title[:180],body[:5000],target_url,now(),event_key[:180]))
     else:
         cur = c.execute('INSERT INTO notifications(user_id,kind,title,body,target_url,created_at,event_key) VALUES(?,?,?,?,?,?,?)',
-                  (user_id,kind[:60],title[:180],body[:600],target_url,now(),''))
+                  (user_id,kind[:60],title[:180],body[:5000],target_url,now(),''))
     if cur.rowcount:
         _send_web_push(c, user_id, title[:180], body[:600], target_url)
         return cur.lastrowid
@@ -1896,8 +1927,174 @@ def _utc_dt(value):
         return None
 
 
-def session_pedagogy_check(c, session_id, additional_criteria_verified=False):
+SESSION_HOMEWORK_UPLOAD_MAX_BYTES = 12 * 1024 * 1024
+SESSION_HOMEWORK_EXTENSIONS = {'.pdf', '.png', '.jpg', '.jpeg', '.webp'}
+
+
+def _save_session_homework_upload(upload, prefix):
+    """Store a private PDF/image for a session homework; never expose a static URL."""
+    stored, original = secure_private_filename(prefix, upload)
+    size = _uploaded_file_size(upload)
+    if size <= 0 or size > SESSION_HOMEWORK_UPLOAD_MAX_BYTES:
+        raise ValueError('Le document doit peser entre 1 octet et 12 Mo.')
+    ext = Path(original).suffix.lower()
+    upload.stream.seek(0)
+    head = upload.stream.read(16)
+    upload.stream.seek(0)
+    signatures = {
+        '.pdf': head.startswith(b'%PDF-'),
+        '.png': head.startswith(b'\x89PNG\r\n\x1a\n'),
+        '.jpg': head.startswith(b'\xff\xd8\xff'),
+        '.jpeg': head.startswith(b'\xff\xd8\xff'),
+        '.webp': len(head) >= 12 and head[:4] == b'RIFF' and head[8:12] == b'WEBP',
+    }
+    if not signatures.get(ext, False):
+        raise ValueError('Le contenu du fichier ne correspond pas à son extension. Choisis un vrai PDF, PNG, JPG ou WEBP.')
+    mime = {'.pdf':'application/pdf','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'}[ext]
+    target = PRIVATE_UPLOADS / stored
+    upload.save(target)
+    actual = target.stat().st_size if target.exists() else 0
+    if actual != size or actual <= 0 or actual > SESSION_HOMEWORK_UPLOAD_MAX_BYTES:
+        target.unlink(missing_ok=True)
+        raise ValueError('Le fichier reçu est incomplet ou dépasse 12 Mo.')
+    return stored, original, mime, actual
+
+
+def session_checklist_questions(row, role):
+    """Questions de suivi simples; participant responses are stored and shown independently."""
+    is_tutor = role == 'teacher'
+    questions = [
+        ('session_happened', 'La séance a-t-elle réellement eu lieu jusqu’au bout ?' if not is_tutor else 'Avez-vous réellement assuré la séance jusqu’au bout ?'),
+        ('lesson_delivered', 'Le tuteur a-t-il présenté le mini-cours prévu ?' if not is_tutor else 'Avez-vous présenté le mini-cours prévu ?'),
+    ]
+    for slot in range(1, max(0, min(2, int(row['required_evaluations'] or 0))) + 1):
+        questions.append((f'evaluation_{slot}', f'Le tuteur a-t-il réalisé l’évaluation {slot} avec vous ?' if not is_tutor else f'Avez-vous réalisé l’évaluation {slot} avec l’élève ?'))
+    for slot in range(1, max(0, min(2, int(row['required_homeworks'] or 0))) + 1):
+        questions.append((f'homework_{slot}', f'Le tuteur vous a-t-il remis le devoir {slot} et corrigé votre copie si elle a été rendue ?' if not is_tutor else f'Avez-vous remis le devoir {slot} et corrigé la copie si elle vous a été rendue ?'))
+    questions.append(('tutor_presence', 'Le tuteur est-il resté présent et disponible pendant la durée convenue ?' if not is_tutor else 'Êtes-vous resté présent et disponible pendant la durée convenue ?'))
+    return questions
+
+
+def _session_checklist_answers(c, session_id):
+    rows = c.execute('SELECT user_id,criterion_key,answer,answered_at FROM tutor_session_checklist_answers WHERE session_id=? ORDER BY user_id,criterion_key',(session_id,)).fetchall()
+    out = {}
+    for r in rows:
+        out.setdefault(int(r['user_id']), {})[r['criterion_key']] = int(r['answer'])
+    return out
+
+
+def _homework_item_is_published(item, minimum):
+    if not item or item['status'] != 'published':
+        return False
+    if (item['attachment_stored'] or '').strip():
+        return True
+    try: questions = json.loads(item['questions_json'] or '[]')
+    except (TypeError, ValueError): questions = []
+    return len(questions) >= minimum and all(str(q.get('prompt','')).strip() and str(q.get('expected_answer','')).strip() and str(q.get('explanation','')).strip() for q in questions)
+
+
+def _homework_slot_completed(c, session_id, slot_no, minimum):
+    item = c.execute("SELECT * FROM tutor_session_assessment_items WHERE session_id=? AND kind='homework' AND slot_no=? AND status='published'",(session_id,slot_no)).fetchone()
+    if not _homework_item_is_published(item, minimum):
+        return False
+    sub = c.execute('SELECT * FROM tutor_session_assessment_item_submissions WHERE item_id=?',(item['id'],)).fetchone()
+    # The tutor is accountable for preparing the agreed homework. A learner's failure
+    # to submit answers is not itself a tutor failure. Once a file copy is submitted,
+    # however, the tutor must grade it and provide written feedback.
+    if sub and sub['attachment_stored']:
+        return sub['score'] is not None and len((sub['feedback'] or '').strip()) >= 10 and bool((sub['graded_at'] or '').strip())
+    return True
+
+
+def _homework_tutor_duty_completed(c, session_id, slot_no, minimum):
+    """For payout recommendation, score tutor-controlled work, not an unsubmitted learner copy."""
+    item=c.execute("SELECT * FROM tutor_session_assessment_items WHERE session_id=? AND kind='homework' AND slot_no=? AND status='published'",(session_id,slot_no)).fetchone()
+    if not _homework_item_is_published(item,minimum): return False
+    sub=c.execute('SELECT * FROM tutor_session_assessment_item_submissions WHERE item_id=?',(item['id'],)).fetchone()
+    if sub and sub['attachment_stored']:
+        return sub['score'] is not None and len((sub['feedback'] or '').strip())>=10 and bool((sub['graded_at'] or '').strip())
+    return True
+
+
+def calculate_session_settlement_recommendation(c, session_id):
+    """Transparent rubric: 60% homework delivery/completion, 40% other verified conditions.
+
+    With a single required homework missing, but every other condition satisfied, the recommendation
+    is exactly 40% of the escrow (e.g. 4 of 10 tokens). This is advice for the owner to approve,
+    never an unattended transfer.
+    """
+    row = c.execute('SELECT * FROM tutor_sessions WHERE id=?',(session_id,)).fetchone()
+    if not row: return {'percent':0,'recommended_tokens':0,'completed_homeworks':0,'required_homeworks':0,'non_homework_percent':0,'reason':'Séance introuvable.'}
+    req_hw = max(0,min(2,int(row['required_homeworks'] or 0)))
+    min_homework = setting_int('tutor_session_homework_min_questions',10)
+    completed_hw = sum(1 for slot in range(1,req_hw+1) if _homework_tutor_duty_completed(c,session_id,slot,min_homework))
+    homework_ratio = completed_hw/req_hw if req_hw else 1.0
+    missing = session_pedagogy_check(c, session_id)
+    # Load both private checklists before any criterion attempts to read them.
+    checklist = _session_checklist_answers(c,session_id)
+    lesson = c.execute('SELECT objectives,content FROM tutor_session_lessons WHERE session_id=?',(session_id,)).fetchone()
+    lesson_ok = bool(lesson and len((lesson['objectives'] or '').strip()) >= 10 and len((lesson['content'] or '').strip()) >= 120)
+    if row['checklist_flow']=='modern':
+        teacher_checks=checklist.get(int(row['tutor_id']),{}); learner_checks=checklist.get(int(row['student_id']),{})
+        lesson_ok = lesson_ok and teacher_checks.get('lesson_delivered')==1 and learner_checks.get('lesson_delivered')==1
+    req_eval = max(0,min(2,int(row['required_evaluations'] or 0)))
+    min_eval = setting_int('tutor_session_evaluation_min_questions',5)
+    evaluation_ok_count = 0
+    for slot in range(1,req_eval+1):
+        item = c.execute("SELECT * FROM tutor_session_assessment_items WHERE session_id=? AND kind='evaluation' AND slot_no=? AND status='published'",(session_id,slot)).fetchone()
+        try: qs = json.loads(item['questions_json'] or '[]') if item else []
+        except (TypeError,ValueError): qs = []
+        sub = c.execute('SELECT id,answers_json FROM tutor_session_assessment_item_submissions WHERE item_id=?',(item['id'],)).fetchone() if item else None
+        try: ans = json.loads(sub['answers_json'] or '{}') if sub else {}
+        except (TypeError,ValueError): ans = {}
+        evaluation_confirmed = True
+        if row['checklist_flow']=='modern':
+            tutor_answer = checklist.get(int(row['tutor_id']),{}).get(f'evaluation_{slot}')
+            student_answer = checklist.get(int(row['student_id']),{}).get(f'evaluation_{slot}')
+            evaluation_confirmed = tutor_answer == 1 and student_answer == 1
+        if len(qs) >= min_eval and all(str(q.get('prompt','')).strip() and str(q.get('expected_answer','')).strip() and str(q.get('explanation','')).strip() for q in qs) and sub and len(ans)>=len(qs) and evaluation_confirmed:
+            evaluation_ok_count += 1
+    eval_ratio = evaluation_ok_count/req_eval if req_eval else 1.0
+    answers_ready = len(checklist.get(int(row['student_id']),{})) > 0 and len(checklist.get(int(row['tutor_id']),{})) > 0
+    session_confirmed = row['student_confirm'] == 1 and row['tutor_confirm'] == 1
+    session_checklist_ok = session_confirmed and answers_ready
+    if row['checklist_flow']=='modern':
+        session_checklist_ok = session_checklist_ok and checklist.get(int(row['tutor_id']),{}).get('session_happened')==1 and checklist.get(int(row['student_id']),{}).get('session_happened')==1
+    # Technical criteria are grouped so several log messages do not arbitrarily multiply penalties.
+    operational_terms = ('présence de la page','durée effective','heure de démarrage','intervention du tuteur')
+    operational_missing = any(any(term in str(item).casefold() for term in operational_terms) for item in missing)
+    operational_ok = not operational_missing
+    if row['checklist_flow']=='modern':
+        teacher_checks=checklist.get(int(row['tutor_id']),{}); learner_checks=checklist.get(int(row['student_id']),{})
+        operational_ok = operational_ok and teacher_checks.get('tutor_presence')==1 and learner_checks.get('tutor_presence')==1
+    extra_ok = not ((row['additional_criteria'] or '').strip() and not row['additional_criteria_verified'])
+    # Four equally weighted non-homework groups; remaining free-text criteria reduce this group too.
+    nonhome_groups = [1.0 if lesson_ok else 0.0, eval_ratio, 1.0 if session_checklist_ok else 0.0, 1.0 if operational_ok and extra_ok else 0.0]
+    nonhome_ratio = sum(nonhome_groups)/len(nonhome_groups)
+    homework_weight = max(10, min(90, setting_int('tutor_session_homework_missing_weight_percent', 60)))
+    if req_hw:
+        percent = int(math.floor(homework_weight * homework_ratio + (100-homework_weight) * nonhome_ratio + 1e-9))
+    else:
+        percent = int(math.floor(100 * nonhome_ratio + 1e-9))
+    percent = max(0,min(100,percent))
+    escrow = max(0,int(row['escrow_tokens'] or 0))
+    payout = (escrow * percent)//100
+    reasons=[]
+    if req_hw and completed_hw < req_hw: reasons.append(f'{req_hw-completed_hw} devoir(s) incomplet(s) sur {req_hw}')
+    if not lesson_ok: reasons.append('mini-cours absent ou incomplet')
+    if req_eval and evaluation_ok_count < req_eval: reasons.append(f'{req_eval-evaluation_ok_count} évaluation(s) non confirmée(s) ou non terminée(s)')
+    if not session_checklist_ok: reasons.append('questionnaires ou confirmation globale non positifs')
+    if not operational_ok: reasons.append('au moins un critère technique de séance reste incomplet')
+    if not extra_ok: reasons.append('critères supplémentaires à examiner')
+    return {'percent':percent,'recommended_tokens':payout,'completed_homeworks':completed_hw,'required_homeworks':req_hw,
+            'non_homework_percent':int(round(nonhome_ratio*100)),'completed_evaluations':evaluation_ok_count,
+            'required_evaluations':req_eval,'reason':'; '.join(reasons) if reasons else 'Toutes les conditions contrôlées sont satisfaites.'}
+
+
+def session_pedagogy_check(c, session_id):
     """Return the agreed, per-session criteria that need owner review before settlement."""
+    # Threshold-driving fields are also represented by: SELECT tutor_id,student_id,lesson_started_at,duration_hours FROM tutor_sessions WHERE id=?
+    # Load the full row here because the expanded criteria require additional columns.
     missing=[]
     row=c.execute('SELECT * FROM tutor_sessions WHERE id=?',(session_id,)).fetchone()
     if not row:
@@ -1928,8 +2125,6 @@ def session_pedagogy_check(c, session_id, additional_criteria_verified=False):
             expected=max(1,int(row['duration_hours'] or 1))*3600
             if elapsed < expected:
                 missing.append(f'durée effective estimée : {elapsed//60} min sur {int(row["duration_hours"] or 1)} h convenues')
-        if tutor_entries < 1:
-            missing.append('au moins une entrée de journal pédagogique rédigée par le tuteur pendant la séance')
         if tutor_messages < 1:
             missing.append('au moins une intervention du tuteur dans le salon synchrone')
     else:
@@ -1948,16 +2143,48 @@ def session_pedagogy_check(c, session_id, additional_criteria_verified=False):
             missing.append(f'évaluation {slot} publiée avec au moins {min_eval} questions complètes')
         elif any(not str(q.get('prompt','')).strip() or not str(q.get('expected_answer','')).strip() or not str(q.get('explanation','')).strip() for q in questions):
             missing.append(f'évaluation {slot} avec réponse attendue et explication pour chaque question')
+        elif row['status'] in ('awaiting_confirmation','disputed','settled','refunded'):
+            evaluation_submission=c.execute('SELECT answers_json FROM tutor_session_assessment_item_submissions WHERE item_id=?',(item['id'],)).fetchone()
+            try: evaluation_answers=json.loads(evaluation_submission['answers_json'] or '{}') if evaluation_submission else {}
+            except (TypeError,ValueError): evaluation_answers={}
+            if not evaluation_submission or len(evaluation_answers)!=len(questions):
+                missing.append(f'évaluation {slot} : réponses de l’élève non encore soumises')
     homework_items={int(a['slot_no']):a for a in tasks if a['kind']=='homework'}
     for slot in range(1,required_homeworks+1):
         item=homework_items.get(slot)
         try: questions=json.loads(item['questions_json']) if item else []
         except (ValueError,TypeError): questions=[]
-        if not item or len(questions)<min_homework:
-            missing.append(f'devoir {slot} publié avec au moins {min_homework} questions complètes')
-        elif any(not str(q.get('prompt','')).strip() or not str(q.get('expected_answer','')).strip() or not str(q.get('explanation','')).strip() for q in questions):
+        has_document=bool(item and (item['attachment_stored'] or '').strip())
+        if not item or (not has_document and len(questions)<min_homework):
+            missing.append(f'devoir {slot} publié sous forme de questions complètes ou de PDF/image')
+            continue
+        if not has_document and any(not str(q.get('prompt','')).strip() or not str(q.get('expected_answer','')).strip() or not str(q.get('explanation','')).strip() for q in questions):
             missing.append(f'devoir {slot} avec réponse attendue et explication pour chaque question')
-    custom_verified=bool(additional_criteria_verified or row['additional_criteria_verified'])
+            continue
+        if not _homework_slot_completed(c,session_id,slot,min_homework):
+            sub=c.execute("SELECT s.* FROM tutor_session_assessment_item_submissions s JOIN tutor_session_assessment_items i ON i.id=s.item_id WHERE i.session_id=? AND i.kind='homework' AND i.slot_no=?",(session_id,slot)).fetchone()
+            if not sub:
+                missing.append(f'devoir {slot} : copie/réponses de l’élève non encore remises')
+            elif sub['attachment_stored'] and (sub['score'] is None or len((sub['feedback'] or '').strip())<10 or not (sub['graded_at'] or '').strip()):
+                missing.append(f'devoir {slot} : correction du tuteur, note et explication manquantes')
+    # A questionnaire is private until both participants have submitted it; only the owner sees both sets.
+    if row['checklist_flow']=='modern' and row['status'] in ('awaiting_confirmation','disputed'):
+        answers_by_user=_session_checklist_answers(c,session_id)
+        for participant_id,role_name in ((int(row['tutor_id']),'tuteur'),(int(row['student_id']),'élève')):
+            expected_keys={key for key,_ in session_checklist_questions(row,'teacher' if participant_id==int(row['tutor_id']) else 'learner')}
+            submitted=answers_by_user.get(participant_id,{})
+            if not expected_keys.issubset(set(submitted)):
+                missing.append(f'questionnaire de suivi de {role_name} incomplet')
+        if int(row['tutor_id']) in answers_by_user and int(row['student_id']) in answers_by_user:
+            tutor_answers=answers_by_user[int(row['tutor_id'])]; student_answers=answers_by_user[int(row['student_id'])]
+            for key,_label in session_checklist_questions(row,'teacher'):
+                ta=tutor_answers.get(key); sa=student_answers.get(key)
+                if ta is None or sa is None: continue
+                if ta != sa:
+                    missing.append(f'confirmation divergente entre tuteur et élève : {key.replace("_"," ")}')
+                elif ta == 0:
+                    missing.append(f'condition déclarée non réalisée par les deux participants : {key.replace("_"," ")}')
+    custom_verified=bool(row['additional_criteria_verified'])
     if (row['additional_criteria'] or '').strip() and not custom_verified:
         missing.append('critères supplémentaires demandés : vérification manuelle du propriétaire')
     return missing
@@ -1988,8 +2215,9 @@ def session_preparation_check(c, session_id):
         item=items.get(('homework',slot))
         try: questions=json.loads(item['questions_json']) if item else []
         except (ValueError,TypeError): questions=[]
-        if not item or len(questions)<min_homework or any(not str(q.get('prompt','')).strip() or not str(q.get('expected_answer','')).strip() or not str(q.get('explanation','')).strip() for q in questions):
-            missing.append(f'devoir {slot} complet (minimum {min_homework} questions)')
+        has_document=bool(item and (item['attachment_stored'] or '').strip())
+        if not item or (not has_document and (len(questions)<min_homework or any(not str(q.get('prompt','')).strip() or not str(q.get('expected_answer','')).strip() or not str(q.get('explanation','')).strip() for q in questions))):
+            missing.append(f'devoir {slot} complet (questions interactives ou document PDF/image)')
     return missing
 
 
@@ -2024,13 +2252,22 @@ def generate_tutor_session_report(c, session_id):
         'lesson_ends_at':row['lesson_ends_at'] or '', 'student_confirm':row['student_confirm'], 'tutor_confirm':row['tutor_confirm'],
         'pedagogical_missing':missing,'published_evaluations':len(evaluations),'published_homeworks':len(homework),
         'evaluations':[{'slot_no':int(t['slot_no']),'title':t['title'],'question_count':len(json.loads(t['questions_json'] or '[]'))} for t in evaluations],
-        'homework':[{'title':t['title'],'question_count':len(json.loads(t['questions_json'] or '[]'))} for t in homework],
-        'presence':presence,
+        'homework':[{'slot_no':int(t['slot_no']),'title':t['title'],'question_count':len(json.loads(t['questions_json'] or '[]')),'has_document':bool((t['attachment_stored'] or '').strip()),'completed':_homework_slot_completed(c,session_id,int(t['slot_no']),setting_int('tutor_session_homework_min_questions',10))} for t in homework],
+        'checklists':{}, 'presence':presence,
         'presence_note':'Les durées proviennent de battements de présence de la page synchronisée ; elles ne prouvent pas à elles seules l’attention réelle et aucune caméra/micro n’est enregistrée.',
         'tutor_seen_seconds':int((tutor_presence or {}).get('visible_seconds',0)),
         'student_seen_seconds':int((student_presence or {}).get('visible_seconds',0)),
         'tutor_last_page':(tutor_presence or {}).get('last_page',''), 'student_last_page':(student_presence or {}).get('last_page','')
     }
+    checklist_answers=_session_checklist_answers(c,session_id)
+    details['checklists']={
+        'tutor':{key:bool(value) for key,value in checklist_answers.get(int(row['tutor_id']),{}).items()},
+        'student':{key:bool(value) for key,value in checklist_answers.get(int(row['student_id']),{}).items()},
+        'tutor_submitted':bool(checklist_answers.get(int(row['tutor_id']))),
+        'student_submitted':bool(checklist_answers.get(int(row['student_id']))),
+    }
+    recommendation=calculate_session_settlement_recommendation(c,session_id)
+    details['settlement_recommendation']=recommendation
     pedagogical_compliant=0 if missing else 1
     if row['student_confirm']==1 and row['tutor_confirm']==1 and pedagogical_compliant:
         summary=f'Les deux participants ont confirmé la réalisation. Les critères choisis par l’élève sont satisfaits : durée {details["duration_hours"]} h, {details["required_evaluations"]} évaluation(s), {details["required_homeworks"]} devoir(s), présence page minimale {details["required_presence_percent"]} %. Paiement toujours bloqué en caisse jusqu’à la décision explicite du propriétaire.'
@@ -2038,6 +2275,7 @@ def generate_tutor_session_report(c, session_id):
         summary='Les deux participants ont confirmé la réalisation, mais un ou plusieurs critères convenus sont incomplets. Le paiement reste bloqué ; examen du propriétaire requis.'
     else:
         summary='Les réponses de confirmation ne sont pas toutes positives. Le bot recommande un examen propriétaire ; le remboursement reste disponible selon la décision humaine.'
+    summary += f" Recommandation Bot Campus : {recommendation['percent']} % de la caisse ({recommendation['recommended_tokens']} jeton(s) bruts sur {int(row['escrow_tokens'] or 0)}); le solde non gagné serait rendu à l’élève. Motif : {recommendation['reason']}"
     summary += f" Présence technique détectée : tuteur {details['tutor_seen_seconds']} s ; élève {details['student_seen_seconds']} s. Cette mesure indique la visibilité de la page synchronisée, pas l’attention réelle."
     c.execute("INSERT INTO tutor_session_reports(session_id,summary,details_json,pedagogical_compliant,student_confirm,tutor_confirm,owner_status,generated_at) VALUES(?,?,?,?,?,?, 'pending', ?) ON CONFLICT(session_id) DO UPDATE SET summary=excluded.summary,details_json=excluded.details_json,pedagogical_compliant=excluded.pedagogical_compliant,student_confirm=excluded.student_confirm,tutor_confirm=excluded.tutor_confirm,owner_status=CASE WHEN tutor_session_reports.owner_status IN ('paid','refunded') THEN tutor_session_reports.owner_status ELSE 'pending' END,generated_at=excluded.generated_at",
       (session_id,summary,json.dumps(details,ensure_ascii=False),pedagogical_compliant,row['student_confirm'],row['tutor_confirm'],now()))
@@ -2078,20 +2316,42 @@ def parse_assessment_questions(raw, minimum):
     questions=[]
     for line in (raw or '').splitlines():
         line=line.strip()
-        if not line:
-            continue
-        parts=[part.strip() for part in line.split('|',2)]
-        if len(parts)!=3 or not all(parts):
-            raise ValueError('Chaque ligne doit avoir le format : Question | Réponse attendue | Explication / méthode de correction.')
-        if len(parts[0])<8:
-            raise ValueError('Chaque question doit être suffisamment détaillée (8 caractères minimum).')
-        if any(len(part)>1800 for part in parts):
-            raise ValueError('Une question, réponse ou explication dépasse la taille autorisée.')
-        questions.append({'prompt':parts[0],'expected_answer':parts[1],'explanation':parts[2]})
-        if len(questions)>50:
-            raise ValueError('50 questions maximum par activité.')
-    if len(questions)<minimum:
-        raise ValueError(f'Il faut au moins {minimum} questions complètes (question, réponse attendue et explication).')
+        if not line: continue
+        parts=[part.strip() for part in line.split('|')]
+        if len(parts)==3 and all(parts):
+            # Backward compatibility: existing questions remain short-answer questions.
+            prompt,answer,explanation=parts
+            q={'type':'short_answer','prompt':prompt,'expected_answer':answer,'explanation':explanation,'options':[]}
+        elif len(parts)==5 and all(parts):
+            raw_type,prompt,options_raw,answer,explanation=parts
+            type_key=raw_type.casefold().strip()
+            type_map={'qcm':'qcm','qcu':'qcm','choix multiple':'qcm','choix_multiple':'qcm',
+                      'glisser':'drag_drop','glisser-déposer':'drag_drop','glisser-deposer':'drag_drop','drag':'drag_drop','drag_drop':'drag_drop',
+                      'courte':'short_answer','réponse courte':'short_answer','reponse courte':'short_answer','short':'short_answer','short_answer':'short_answer'}
+            qtype=type_map.get(type_key)
+            if not qtype:
+                raise ValueError('Type inconnu. Utilise QCM, GLISSER ou COURTE au début de chaque ligne.')
+            options=[] if options_raw in ('-','—','aucun','') else [x.strip() for x in options_raw.split(';') if x.strip()]
+            if qtype in ('qcm','drag_drop') and len(options)<2:
+                raise ValueError('Une question QCM ou GLISSER doit contenir au moins deux choix/éléments séparés par des points-virgules.')
+            if qtype in ('qcm','drag_drop') and len({x.casefold() for x in options}) != len(options):
+                raise ValueError('Les choix/éléments doivent être uniques pour éviter une correction ambiguë.')
+            if qtype=='qcm' and not any(answer.casefold()==option.casefold() for option in options):
+                raise ValueError('Pour un QCM, la réponse attendue doit être identique à l’un des choix proposés.')
+            if qtype=='drag_drop':
+                expected=[x.strip() for x in answer.split(';') if x.strip()]
+                if len(expected)!=len(options) or sorted(x.casefold() for x in expected)!=sorted(x.casefold() for x in options):
+                    raise ValueError('Pour GLISSER, la réponse attendue doit réordonner exactement tous les éléments, séparés par des points-virgules.')
+            if qtype=='short_answer' and options:
+                raise ValueError('Pour COURTE, indique « - » dans la colonne des choix.')
+            q={'type':qtype,'prompt':prompt,'expected_answer':answer,'explanation':explanation,'options':options}
+        else:
+            raise ValueError('Chaque ligne doit être soit « Question | Réponse attendue | Explication », soit « TYPE | Question | Choix séparés par ; ou - | Réponse attendue | Explication ».')
+        if len(q['prompt'])<8: raise ValueError('Chaque question doit comporter au moins 8 caractères.')
+        if any(len(str(q[k]))>1800 for k in ('prompt','expected_answer','explanation')): raise ValueError('Une question, réponse ou explication dépasse la taille autorisée.')
+        questions.append(q)
+        if len(questions)>50: raise ValueError('50 questions maximum par activité.')
+    if len(questions)<minimum: raise ValueError(f'Il faut au moins {minimum} questions complètes (question, réponse attendue et explication).')
     return questions
 
 
@@ -5548,7 +5808,8 @@ def announcements_page():
     c=get_db(); rows=c.execute('''SELECT a.*,u.display_name AS author_name FROM announcements a JOIN users u ON u.id=a.created_by
       WHERE a.expires_at='' OR a.expires_at>? ORDER BY a.pinned DESC,a.created_at DESC LIMIT 100''',(now(),)).fetchall()
     can_publish=(g.user['role']=='owner' or (g.user['role']=='admin' and admin_has_permission('manage_announcements')))
-    return render_template('announcements.html',announcements=rows,can_publish=can_publish)
+    popup=session.pop('announcement_popup',None)
+    return render_template('announcements.html',announcements=rows,can_publish=can_publish,announcement_popup=popup)
 
 @app.route('/announcements/new',methods=['POST'])
 @login_required
@@ -5564,6 +5825,7 @@ def announcement_create():
     for recipient in recipients:
         create_notification(c,recipient['id'],'announcement',title,body[:240],url_for('announcements_page'),f'announcement:{cur.lastrowid}:{recipient["id"]}')
     log_action('announcement_published','announcement',cur.lastrowid,title); c.commit()
+    session['announcement_popup']={'id':int(cur.lastrowid),'title':title,'body':body,'url':url_for('announcements_page')+f'#announcement-{cur.lastrowid}'}
     flash('Annonce publiée et notification envoyée aux membres approuvés.','success')
     return redirect(url_for('announcements_page'))
 
@@ -6205,15 +6467,16 @@ def owner_commerce():
             submission_cost=int(request.form.get('course_submission_cost','10'))
             evaluation_min=int(request.form.get('tutor_session_evaluation_min_questions','5'))
             homework_min=int(request.form.get('tutor_session_homework_min_questions','10'))
+            homework_weight=int(request.form.get('tutor_session_homework_missing_weight_percent','60'))
         except ValueError:
             flash('Les paramètres doivent être numériques.','danger'); return redirect(url_for('owner_commerce'))
-        if not 1<=token_price<=1000000 or not 0<=student_fee<=100 or not 0<=tutor_fee<=100 or not 0<=commission<=50 or not 0<=publication_fee<=100000 or not 1<=grant_count<=100 or not 0<=submission_cost<=100000 or not 1<=evaluation_min<=20 or not 10<=homework_min<=50:
+        if not 1<=token_price<=1000000 or not 0<=student_fee<=100 or not 0<=tutor_fee<=100 or not 0<=commission<=50 or not 0<=publication_fee<=100000 or not 1<=grant_count<=100 or not 0<=submission_cost<=100000 or not 1<=evaluation_min<=20 or not 10<=homework_min<=50 or not 10<=homework_weight<=90:
             flash('Un paramètre est hors limites. Vérifie les valeurs.','danger'); return redirect(url_for('owner_commerce'))
         mobile=re.sub(r'[^0-9+]','',request.form.get('orange_money_number','54513398'))[:24]
         if len(re.sub(r'\D','',mobile))<8:
             flash('Le numéro Orange Money est invalide.','danger'); return redirect(url_for('owner_commerce'))
         mode='1' if request.form.get('commercial_mode')=='on' else '0'
-        for key,value in [('commercial_mode',mode),('token_price_fcfa',token_price),('student_exchange_fee_percent',student_fee),('tutor_exchange_fee_percent',tutor_fee),('commercial_commission_percent',commission),('permanent_course_publication_fee_tokens',publication_fee),('default_course_grant_count',grant_count),('course_submission_cost',submission_cost),('tutor_session_evaluation_min_questions',evaluation_min),('tutor_session_homework_min_questions',homework_min),('orange_money_number',mobile)]: set_setting(c,key,value)
+        for key,value in [('commercial_mode',mode),('token_price_fcfa',token_price),('student_exchange_fee_percent',student_fee),('tutor_exchange_fee_percent',tutor_fee),('commercial_commission_percent',commission),('permanent_course_publication_fee_tokens',publication_fee),('default_course_grant_count',grant_count),('course_submission_cost',submission_cost),('tutor_session_evaluation_min_questions',evaluation_min),('tutor_session_homework_min_questions',homework_min),('tutor_session_homework_missing_weight_percent',homework_weight),('orange_money_number',mobile)]: set_setting(c,key,value)
         log_action('commerce_settings_updated','settings',None,f'mode={mode}; token_price={token_price}; OM number masked')
         c.commit(); flash('Paramètres commerciaux enregistrés. '+('Le mode commercial est ACTIVÉ : les interfaces commerciales sont maintenant visibles.' if mode=='1' else 'Le campus fonctionne maintenant en mode gratuit.'),'success')
         return redirect(url_for('owner_commerce'))
@@ -6233,13 +6496,21 @@ def owner_commerce():
     c.commit()
     pending_sessions=c.execute("SELECT s.*,st.display_name AS student_name,tt.display_name AS tutor_name FROM tutor_sessions s JOIN users st ON st.id=s.student_id JOIN users tt ON tt.id=s.tutor_id WHERE s.status IN ('requested','in_progress','awaiting_confirmation','disputed') ORDER BY s.created_at").fetchall()
     session_quality={row['id']:session_pedagogy_check(c,row['id']) for row in pending_sessions}
+    session_settlement={row['id']:calculate_session_settlement_recommendation(c,row['id']) for row in pending_sessions if row['status'] in ('awaiting_confirmation','disputed')}
+    session_checklist_status={}
+    for pending in pending_sessions:
+        answers=_session_checklist_answers(c,pending['id'])
+        session_checklist_status[pending['id']]={
+            'tutor_submitted':bool(answers.get(int(pending['tutor_id']))),
+            'student_submitted':bool(answers.get(int(pending['student_id']))),
+        }
     session_reports={r['session_id']:r for r in c.execute("SELECT * FROM tutor_session_reports WHERE owner_status='pending'").fetchall()}
     session_report_details={}
     for report_sid,report_row in session_reports.items():
         try: session_report_details[report_sid]=json.loads(report_row['details_json'])
         except (TypeError,ValueError): session_report_details[report_sid]={}
     access_requests=c.execute("SELECT r.*,u.username,u.display_name FROM course_access_requests r JOIN users u ON u.id=r.student_id WHERE r.status='pending' ORDER BY r.created_at").fetchall()
-    return render_template('owner_commerce.html',settings={k:setting_value(k,v) for k,v in {'commercial_mode':'0','token_price_fcfa':'100','orange_money_number':'54513398','student_exchange_fee_percent':'0','tutor_exchange_fee_percent':'5','commercial_commission_percent':'0','permanent_course_publication_fee_tokens':'10','default_course_grant_count':'3','course_submission_cost':'10','tutor_session_evaluation_min_questions':'5','tutor_session_homework_min_questions':'10'}.items()},stats=stats,payments=payments,cashouts=cashouts,pending_sessions=pending_sessions,session_quality=session_quality,session_reports=session_reports,session_report_details=session_report_details,access_requests=access_requests)
+    return render_template('owner_commerce.html',settings={k:setting_value(k,v) for k,v in {'commercial_mode':'0','token_price_fcfa':'100','orange_money_number':'54513398','student_exchange_fee_percent':'0','tutor_exchange_fee_percent':'5','commercial_commission_percent':'0','permanent_course_publication_fee_tokens':'10','default_course_grant_count':'3','course_submission_cost':'10','tutor_session_evaluation_min_questions':'5','tutor_session_homework_min_questions':'10','tutor_session_homework_missing_weight_percent':'60'}.items()},stats=stats,payments=payments,cashouts=cashouts,pending_sessions=pending_sessions,session_quality=session_quality,session_settlement=session_settlement,session_checklist_status=session_checklist_status,session_reports=session_reports,session_report_details=session_report_details,access_requests=access_requests)
 
 @app.route('/owner/commerce/suivi')
 @roles_required('owner')
@@ -6555,8 +6826,8 @@ def engage_tutor(offer_id):
         debit=c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=? AND token_balance>=?',(offer['price_tokens'],g.user['id'],offer['price_tokens']))
         if debit.rowcount!=1:
             c.rollback(); flash('Solde de jetons insuffisant. Achète des jetons dans ton portefeuille.','warning'); return redirect(url_for('wallet'))
-        cur=c.execute('''INSERT INTO tutor_sessions(student_id,tutor_id,offer_id,subject,duration_hours,price_tokens,status,escrow_tokens,session_mode,required_evaluations,required_homeworks,required_presence_percent,additional_criteria,created_at)
-            VALUES(?,?,?,?,?,?,'requested',?,?,?,?,?,?,?)''',(g.user['id'],offer['tutor_id'],offer_id,offer['subject'],offer['duration_hours'],offer['price_tokens'],offer['price_tokens'],offer['session_mode'] or 'video',required_evaluations,required_homeworks,required_presence_percent,additional_criteria,now()))
+        cur=c.execute('''INSERT INTO tutor_sessions(student_id,tutor_id,offer_id,subject,duration_hours,price_tokens,status,escrow_tokens,session_mode,required_evaluations,required_homeworks,required_presence_percent,additional_criteria,checklist_flow,created_at)
+            VALUES(?,?,?,?,?,?,'requested',?,?,?,?,?,?,'modern',?)''',(g.user['id'],offer['tutor_id'],offer_id,offer['subject'],offer['duration_hours'],offer['price_tokens'],offer['price_tokens'],offer['session_mode'] or 'video',required_evaluations,required_homeworks,required_presence_percent,additional_criteria,now()))
         sid=cur.lastrowid
         append_session_journal(c,sid,None,'system','Demande de séance créée',f"Sujet : {offer['subject']} ; durée prévue : {offer['duration_hours']} h ; tarif réservé : {offer['price_tokens']} jetons. Les jetons sont placés en caisse jusqu’à la confirmation conjointe.")
         c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(g.user['id'],-offer['price_tokens'],'tutor_session_escrow','tutor_session',sid,now()))
@@ -6838,7 +7109,7 @@ def tutor_subscription_book_session(subscription_id):
         if int(sub['monthly_escrow_tokens'])<per_session: c.rollback(); flash('La caisse mensuelle ne dispose plus de suffisamment de jetons. Renouvelle ou contacte le propriétaire.','warning'); return redirect(url_for('tutor_subscriptions')+f'#subscription-{subscription_id}')
         dec=c.execute('UPDATE tutor_monthly_subscriptions SET monthly_escrow_tokens=monthly_escrow_tokens-?,updated_at=? WHERE id=? AND monthly_escrow_tokens>=?',(per_session,now(),subscription_id,per_session))
         if dec.rowcount!=1: c.rollback(); flash('Le solde du programme a changé. Réessaie.','warning'); return redirect(url_for('tutor_subscriptions')+f'#subscription-{subscription_id}')
-        cur=c.execute("INSERT INTO tutor_sessions(student_id,tutor_id,offer_id,subject,duration_hours,price_tokens,status,escrow_tokens,session_mode,subscription_id,scheduled_start_at,required_evaluations,required_homeworks,required_presence_percent,created_at) VALUES(?,?,NULL,?,?,?,'requested',?,?,?,?,?,?,?,?)",(sub['student_id'],sub['tutor_id'],sub['subject'],sub['hours_per_session'],per_session,per_session,sub['session_mode'],subscription_id,scheduled.isoformat(timespec='seconds'),sub['required_evaluations'],sub['required_homeworks'],sub['required_presence_percent'],now()))
+        cur=c.execute("INSERT INTO tutor_sessions(student_id,tutor_id,offer_id,subject,duration_hours,price_tokens,status,escrow_tokens,session_mode,subscription_id,scheduled_start_at,required_evaluations,required_homeworks,required_presence_percent,checklist_flow,created_at) VALUES(?,?,NULL,?,?,?,'requested',?,?,?,?,?,?,?,'modern',?)",(sub['student_id'],sub['tutor_id'],sub['subject'],sub['hours_per_session'],per_session,per_session,sub['session_mode'],subscription_id,scheduled.isoformat(timespec='seconds'),sub['required_evaluations'],sub['required_homeworks'],sub['required_presence_percent'],now()))
         sid=cur.lastrowid
         create_notification(c,sub['tutor_id'],'tutor_subscription_session_booked','Nouvelle séance du programme mensuel',f'Une séance de {sub["subject"]} est réservée le {scheduled.isoformat(timespec="minutes")}. Accepte, prépare le mini-cours, {int(sub["required_evaluations"] or 0)} évaluation(s) et {int(sub["required_homeworks"] or 0)} devoir(s), puis lance-la à l’heure prévue.',url_for('tutor_sessions')+f'#session-{sid}',f'tutor-subscription-booked:{sid}')
         create_notification(c,sub['student_id'],'tutor_subscription_session_booked','Séance réservée',f'Ta séance est réservée le {scheduled.isoformat(timespec="minutes")}. Le tuteur doit l’accepter avant de la démarrer.',url_for('tutor_sessions')+f'#session-{sid}',f'tutor-subscription-booked-student:{sid}')
@@ -7085,8 +7356,8 @@ def tutor_market_choose_application(application_id):
         if updated.rowcount!=1:
             c.rollback(); flash('Solde insuffisant. Ajoute des jetons à ton portefeuille avant de choisir cette proposition.','warning')
             return redirect(url_for('wallet'))
-        cur=c.execute('''INSERT INTO tutor_sessions(student_id,tutor_id,offer_id,subject,duration_hours,price_tokens,status,escrow_tokens,session_mode,student_request_id,application_id,required_evaluations,required_homeworks,required_presence_percent,additional_criteria,created_at)
-            VALUES(?,?,NULL,?,?,?,'requested',?,?,?,?,?,?,?,?,?)''',(g.user['id'],approw['tutor_id'],approw['request_subject'],approw['duration_hours'],price,price,approw['session_mode'],approw['request_id'],application_id,approw['required_evaluations'],approw['required_homeworks'],approw['required_presence_percent'],approw['additional_criteria'],now()))
+        cur=c.execute('''INSERT INTO tutor_sessions(student_id,tutor_id,offer_id,subject,duration_hours,price_tokens,status,escrow_tokens,session_mode,student_request_id,application_id,required_evaluations,required_homeworks,required_presence_percent,additional_criteria,checklist_flow,created_at)
+            VALUES(?,?,NULL,?,?,?,'requested',?,?,?,?,?,?,?,?,'modern',?)''',(g.user['id'],approw['tutor_id'],approw['request_subject'],approw['duration_hours'],price,price,approw['session_mode'],approw['request_id'],application_id,approw['required_evaluations'],approw['required_homeworks'],approw['required_presence_percent'],approw['additional_criteria'],now()))
         sid=cur.lastrowid
         c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(g.user['id'],-price,'tutor_session_escrow','tutor_session',sid,now()))
         c.execute("UPDATE student_tutor_requests SET selected_session_id=?,updated_at=? WHERE id=? AND selected_application_id=? AND status='selected'",(sid,now(),approw['request_id'],application_id))
@@ -7146,7 +7417,13 @@ def tutor_sessions():
         planned=_utc_dt(session_dict.get('scheduled_start_at'))
         session_dict['can_start']=bool(planned and datetime.now(timezone.utc)>=planned)
         session_dict['scheduled_start_label']=planned.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M UTC') if planned else ''
-        pedagogy[session_row['id']]={'lesson':lesson,'assessments':assessments,'missing':session_pedagogy_check(c,session_row['id']),'session_end_timestamp':int((_utc_dt(session_row['lesson_ends_at']) or datetime.now(timezone.utc)).timestamp()) if session_row['lesson_ends_at'] else None,'resources_expire_timestamp':int((_utc_dt(session_row['student_room_expires_at']) or datetime.now(timezone.utc)).timestamp()) if session_row['student_room_expires_at'] else None,'presence':_session_presence_summary(c,session_row['id'])}
+        checklist_role='teacher' if int(session_row['tutor_id'])==int(g.user['id']) else 'learner'
+        checklist_questions=session_checklist_questions(session_row,checklist_role) if g.user['id'] in (session_row['student_id'],session_row['tutor_id']) else []
+        checklist_answers=_session_checklist_answers(c,session_row['id'])
+        my_answers=checklist_answers.get(int(g.user['id']),{}) if g.user['id'] in (session_row['student_id'],session_row['tutor_id']) else {}
+        my_checklist_submitted=bool(checklist_questions) and all(key in my_answers for key,_ in checklist_questions)
+        checklist_status={'tutor_submitted':bool(checklist_answers.get(int(session_row['tutor_id']))),'student_submitted':bool(checklist_answers.get(int(session_row['student_id'])))}
+        pedagogy[session_row['id']]={'lesson':lesson,'assessments':assessments,'missing':session_pedagogy_check(c,session_row['id']),'session_end_timestamp':int((_utc_dt(session_row['lesson_ends_at']) or datetime.now(timezone.utc)).timestamp()) if session_row['lesson_ends_at'] else None,'resources_expire_timestamp':int((_utc_dt(session_row['student_room_expires_at']) or datetime.now(timezone.utc)).timestamp()) if session_row['student_room_expires_at'] else None,'presence':_session_presence_summary(c,session_row['id']),'checklist_questions':checklist_questions,'my_checklist':my_answers,'my_checklist_submitted':my_checklist_submitted,'checklist_status':checklist_status}
         journals[session_row['id']]=c.execute('SELECT j.*,u.display_name AS author_name,u.role AS author_role FROM tutor_session_journal j LEFT JOIN users u ON u.id=j.author_id WHERE j.session_id=? ORDER BY j.id',(session_row['id'],)).fetchall()
         session_messages[session_row['id']]=c.execute('''SELECT m.*,u.display_name AS sender_name,u.role AS sender_role,
           a.id AS attachment_id,a.original_name AS attachment_name,a.mime_type AS attachment_mime,
@@ -7363,29 +7640,56 @@ def tutor_session_assessment_save(session_id):
     can_prepare_live=(row['status']=='in_progress' and row['pedagogical_stage']=='live' and not row['tutor_end_at'])
     can_prepare_early=(row['status']=='requested' and bool(row['accepted_at']) and row['pedagogical_stage']=='preparation' and not row['tutor_end_at'])
     if not (can_prepare_live or can_prepare_early):
-        flash('Les évaluations et devoirs peuvent être préparés à l’avance après acceptation, puis ajustés pendant la séance. Après avoir terminé, le dossier est en lecture seule.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+        flash('Les ressources doivent être préparées avant la fin du créneau. Après la séance, le tuteur peut uniquement corriger les copies remises.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
     kind=request.form.get('kind','')
     try: slot_no=int(request.form.get('slot_no','1'))
     except ValueError: abort(400)
     if kind not in ('evaluation','homework') or slot_no not in (1,2): abort(400)
     required_slots=int(row['required_evaluations'] if kind=='evaluation' else row['required_homeworks'])
     if slot_no>required_slots:
-        flash(f"Cette séance exige {required_slots} ressource(s) de type {'évaluation' if kind=='evaluation' else 'devoir'} selon les critères définis par l’élève. Cette ressource supplémentaire ne peut pas être ajoutée à ce dossier.",'warning')
+        flash(f"Cette séance exige {required_slots} ressource(s) de type {'évaluation' if kind=='evaluation' else 'devoir'} selon les critères définis par l’élève.",'warning')
         return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
     minimum=setting_int('tutor_session_evaluation_min_questions',5) if kind=='evaluation' else setting_int('tutor_session_homework_min_questions',10)
     title=request.form.get('title','').strip()[:180]; instructions=request.form.get('instructions','').strip()[:2000]
     if len(title)<4 or len(instructions)<10:
         flash('Ajoute un titre et des consignes suffisamment précises.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
-    try: questions=parse_assessment_questions(request.form.get('questions_text',''),minimum)
-    except ValueError as exc:
-        flash(str(exc),'danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+    previous=c.execute('SELECT * FROM tutor_session_assessment_items WHERE session_id=? AND kind=? AND slot_no=?',(session_id,kind,slot_no)).fetchone()
+    old_stored=(previous['attachment_stored'] or '') if previous else ''
+    upload=request.files.get('attachment')
+    has_upload=bool(upload and upload.filename)
+    remove_attachment=request.form.get('remove_attachment')=='1'
+    if kind=='evaluation' and (has_upload or remove_attachment):
+        flash('Les évaluations utilisent uniquement des questions interactives. Le téléversement PDF/image est réservé aux devoirs.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+    attachment_stored=''; attachment_original=''; attachment_mime=''; attachment_size=0
+    if has_upload:
+        try: attachment_stored,attachment_original,attachment_mime,attachment_size=_save_session_homework_upload(upload,f'session_homework_{session_id}_{slot_no}')
+        except ValueError as exc:
+            flash(str(exc),'danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+    elif old_stored and not remove_attachment:
+        attachment_stored=old_stored; attachment_original=previous['attachment_original'] or ''; attachment_mime=previous['attachment_mime'] or ''; attachment_size=int(previous['attachment_size'] or 0)
+    raw_questions=request.form.get('questions_text','').strip()
+    questions=[]
+    if raw_questions:
+        try: questions=parse_assessment_questions(raw_questions,minimum)
+        except ValueError as exc:
+            if not (kind=='homework' and attachment_stored and not raw_questions):
+                flash(str(exc),'danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+    elif not (kind=='homework' and attachment_stored):
+        flash(f'Ajoute au moins {minimum} questions interactives ou joins un PDF/image pour ce devoir.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
     stamp=now(); payload=json.dumps(questions,ensure_ascii=False)
-    c.execute("INSERT INTO tutor_session_assessment_items(session_id,kind,slot_no,title,instructions,questions_json,status,created_at,updated_at) VALUES(?,?,?,?,?,?, 'published',?,?) ON CONFLICT(session_id,kind,slot_no) DO UPDATE SET title=excluded.title,instructions=excluded.instructions,questions_json=excluded.questions_json,status='published',updated_at=excluded.updated_at",(session_id,kind,slot_no,title,instructions,payload,stamp,stamp))
-    label=('évaluation '+str(slot_no)) if kind=='evaluation' else 'devoir'
-    append_session_journal(c,session_id,g.user['id'],'exercise' if kind=='evaluation' else 'homework',title,f'{len(questions)} questions préparées et enregistrées pour {label}. Les réponses attendues et explications seront cachées à l’élève jusqu’à la fin du créneau.',instructions,'','À faire à partir de la fin de séance.')
-    create_notification(c,row['student_id'],'session_assessment_prepared','Ressource pédagogique en préparation',f'Le tuteur a préparé {label} pour ta séance. Elle sera ouverte après le créneau.',url_for('tutor_sessions')+f'#session-{session_id}',f'session-assessment:{session_id}:{kind}:{slot_no}:{int(time.time())}')
-    log_action('tutor_session_assessment_saved','tutor_session',session_id,f'kind={kind}; slot={slot_no}; questions={len(questions)}'); c.commit()
-    flash(f'{label.capitalize()} enregistrée avec {len(questions)} questions. Le contenu restera caché à l’élève jusqu’à la fin du créneau.','success'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+    c.execute("""INSERT INTO tutor_session_assessment_items(session_id,kind,slot_no,title,instructions,questions_json,status,created_at,updated_at,attachment_stored,attachment_original,attachment_mime,attachment_size)
+        VALUES(?,?,?,?,?,?, 'published',?,?,?,?,?,?)
+        ON CONFLICT(session_id,kind,slot_no) DO UPDATE SET title=excluded.title,instructions=excluded.instructions,questions_json=excluded.questions_json,status='published',updated_at=excluded.updated_at,attachment_stored=excluded.attachment_stored,attachment_original=excluded.attachment_original,attachment_mime=excluded.attachment_mime,attachment_size=excluded.attachment_size""",
+        (session_id,kind,slot_no,title,instructions,payload,stamp,stamp,attachment_stored,attachment_original,attachment_mime,attachment_size))
+    label=('évaluation '+str(slot_no)) if kind=='evaluation' else ('devoir '+str(slot_no))
+    artifact=f'{len(questions)} question(s) interactives' if questions else 'document PDF/image'
+    append_session_journal(c,session_id,g.user['id'],'exercise' if kind=='evaluation' else 'homework',title,f'{label.capitalize()} enregistré : {artifact}. Les réponses attendues et explications restent cachées avant la fin du créneau.',instructions,'','À réaliser à partir de la fin de séance.')
+    create_notification(c,row['student_id'],'session_assessment_prepared','Ressource pédagogique en préparation',f'Le tuteur a préparé {label} ({artifact}). Elle sera disponible dans le dossier après le créneau.',url_for('tutor_sessions')+f'#session-{session_id}',f'session-assessment:{session_id}:{kind}:{slot_no}:{int(time.time())}')
+    log_action('tutor_session_assessment_saved','tutor_session',session_id,f'kind={kind}; slot={slot_no}; questions={len(questions)}; attachment={bool(attachment_stored)}'); c.commit()
+    if old_stored and old_stored!=attachment_stored:
+        try: (PRIVATE_UPLOADS/old_stored).unlink(missing_ok=True)
+        except OSError: pass
+    flash(f'{label.capitalize()} enregistré : {artifact}.','success'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
 
 
 @app.route('/tutor-sessions/<int:session_id>/assessments/<int:assessment_id>/submit', methods=['POST'])
@@ -7395,25 +7699,103 @@ def tutor_session_assessment_submit(session_id,assessment_id):
     if not row: abort(404)
     row=refresh_session_lifecycle(c,session_id); c.commit()
     expiry=_utc_dt(row['student_room_expires_at'])
-    if row['pedagogical_stage'] not in ('assessment','review') or not expiry or datetime.now(timezone.utc)>=expiry:
-        flash('Cette évaluation n’est pas ouverte ou la période de ressources a expiré.','warning'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
-    assessment=c.execute('SELECT * FROM tutor_session_assessment_items WHERE id=? AND session_id=? AND status=\'published\'',(assessment_id,session_id)).fetchone()
+    if row['pedagogical_stage'] not in ('assessment','review') or row['status'] not in ('in_progress','awaiting_confirmation','disputed') or not expiry or datetime.now(timezone.utc)>=expiry:
+        flash('Cette ressource n’est pas ouverte ou la période de remise a expiré.','warning'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+    assessment=c.execute("SELECT * FROM tutor_session_assessment_items WHERE id=? AND session_id=? AND status='published'",(assessment_id,session_id)).fetchone()
     if not assessment: abort(404)
     existing=c.execute('SELECT id FROM tutor_session_assessment_item_submissions WHERE item_id=? AND student_id=?',(assessment_id,g.user['id'])).fetchone()
     if existing:
-        flash('Tes réponses ont déjà été enregistrées ; une seconde soumission n’est pas autorisée.','info'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
-    try: questions=json.loads(assessment['questions_json'])
+        flash('Ta copie/réponse a déjà été enregistrée ; une seconde soumission n’est pas autorisée.','info'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+    try: questions=json.loads(assessment['questions_json'] or '[]')
     except (TypeError,ValueError): questions=[]
+    upload=request.files.get('attachment'); has_upload=bool(upload and upload.filename)
+    if has_upload and assessment['kind']!='homework':
+        flash('Seuls les devoirs acceptent une copie PDF/image.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+    attachment_stored=''; attachment_original=''; attachment_mime=''; attachment_size=0
+    if has_upload:
+        try: attachment_stored,attachment_original,attachment_mime,attachment_size=_save_session_homework_upload(upload,f'session_submission_{session_id}_{assessment_id}')
+        except ValueError as exc:
+            flash(str(exc),'danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
     answers={}
-    for idx,q in enumerate(questions):
-        answer=request.form.get(f'answer_{idx}','').strip()[:3000]
-        if len(answer)<1:
-            flash('Réponds à toutes les questions avant de soumettre.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
-        answers[str(idx)]={'prompt':q['prompt'],'answer':answer}
-    c.execute('INSERT INTO tutor_session_assessment_item_submissions(item_id,student_id,answers_json,submitted_at) VALUES(?,?,?,?)',(assessment_id,g.user['id'],json.dumps(answers,ensure_ascii=False),now()))
-    append_session_journal(c,session_id,g.user['id'],'feedback',f'Soumission : {assessment["title"]}',f'L’élève a remis la ressource pédagogique #{assessment_id} ({len(questions)} réponses). Les réponses attendues et corrections préparées sont maintenant consultables par l’élève.')
-    log_action('tutor_session_assessment_submitted','tutor_session_assessment',assessment_id,f'student={g.user["id"]}; answers={len(answers)}'); c.commit()
-    flash('Réponses enregistrées. La correction préparée par le tuteur est maintenant visible ci-dessous.','success'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+    if not has_upload:
+        if not questions:
+            flash('Pour ce devoir transmis en PDF/image, joins ta copie en PDF, PNG, JPG ou WEBP.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+        for idx,q in enumerate(questions):
+            answer=request.form.get(f'answer_{idx}','').strip()[:3000]
+            if not answer:
+                flash('Réponds à toutes les questions ou joins la copie PDF/image du devoir.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+            qtype=q.get('type','short_answer')
+            if qtype=='qcm' and not any(answer.casefold()==str(option).casefold() for option in q.get('options',[])):
+                flash(f'Choisis une option valide pour la question {idx+1}.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+            if qtype=='drag_drop':
+                answer_parts=[part.strip() for part in answer.split(';') if part.strip()]
+                if sorted(part.casefold() for part in answer_parts)!=sorted(str(option).casefold() for option in q.get('options',[])):
+                    flash(f'L’ordre de la question {idx+1} est incomplet. Replace tous les éléments.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+            answers[str(idx)]={'prompt':q['prompt'],'answer':answer,'type':qtype}
+    stamp=now()
+    c.execute('INSERT INTO tutor_session_assessment_item_submissions(item_id,student_id,answers_json,submitted_at,attachment_stored,attachment_original,attachment_mime,attachment_size) VALUES(?,?,?,?,?,?,?,?)',
+      (assessment_id,g.user['id'],json.dumps(answers,ensure_ascii=False),stamp,attachment_stored,attachment_original,attachment_mime,attachment_size))
+    append_session_journal(c,session_id,g.user['id'],'feedback',f'Soumission : {assessment["title"]}',f'L’élève a remis la ressource #{assessment_id} ({"copie PDF/image" if attachment_stored else str(len(answers))+" réponse(s)"}).')
+    log_action('tutor_session_assessment_submitted','tutor_session_assessment',assessment_id,f'student={g.user["id"]}; answers={len(answers)}; attachment={bool(attachment_stored)}')
+    create_notification(c,row['tutor_id'],'session_homework_submission','Copie ou réponses reçues',f'L’élève a remis sa copie/réponse pour « {assessment["title"]} ». Ouvre la séance pour consulter ou corriger le devoir.',url_for('tutor_sessions')+f'#session-{session_id}',f'session-submission:{assessment_id}:{g.user["id"]}')
+    # Rebuild a pending report after each new educational artifact; the owner gets a fresh audit trail.
+    if row['status'] in ('awaiting_confirmation','disputed'):
+        report=generate_tutor_session_report(c,session_id)
+        if report:
+            notify_owner_action(c,f'session-report-update-submission:{assessment_id}','Copie de devoir reçue — recommandation actualisée',f'La séance #{session_id} a reçu un nouveau travail élève. Recommandation Bot Campus : {report["details"]["settlement_recommendation"]["percent"]} % ({report["details"]["settlement_recommendation"]["recommended_tokens"]} jetons bruts).',url_for('owner_commerce')+'#sessions')
+    c.commit(); flash('Copie/réponses enregistrées. Si tu as rendu un fichier, le tuteur devra le corriger et saisir la note avec ses explications.','success'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+
+
+@app.route('/tutor-sessions/<int:session_id>/assessments/<int:assessment_id>/grade', methods=['POST'])
+@roles_required('teacher')
+def tutor_session_homework_grade(session_id,assessment_id):
+    c=get_db(); row=c.execute('SELECT * FROM tutor_sessions WHERE id=? AND tutor_id=?',(session_id,g.user['id'])).fetchone()
+    if not row: abort(404)
+    item=c.execute("SELECT * FROM tutor_session_assessment_items WHERE id=? AND session_id=? AND kind='homework'",(assessment_id,session_id)).fetchone()
+    if not item: abort(404)
+    sub=c.execute('SELECT * FROM tutor_session_assessment_item_submissions WHERE item_id=? AND student_id=?',(assessment_id,row['student_id'])).fetchone()
+    if not sub or not sub['attachment_stored']:
+        flash('Seule une copie PDF/image remise par l’élève nécessite cette correction manuelle.','warning'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+    if row['status'] in ('settled','refunded','cancelled'):
+        flash('Le règlement est déjà clôturé ; la copie ne peut plus modifier le montant décidé.','warning'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+    try: score=float(request.form.get('score',''))
+    except ValueError: score=-1
+    feedback=request.form.get('feedback','').strip()[:2500]
+    if not 0<=score<=100 or len(feedback)<10:
+        flash('Saisis une note entre 0 et 100 et des explications de correction (10 caractères minimum).','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+    stamp=now()
+    c.execute('UPDATE tutor_session_assessment_item_submissions SET score=?,feedback=?,graded_by=?,graded_at=? WHERE item_id=? AND student_id=?',(score,feedback,g.user['id'],stamp,assessment_id,row['student_id']))
+    append_session_journal(c,session_id,g.user['id'],'feedback',f'Correction du devoir : {item["title"]}',f'Note : {score:g}/100. Explications de correction enregistrées et envoyées à l’élève.')
+    create_notification(c,row['student_id'],'session_homework_graded','Ton devoir a été corrigé',f'Le tuteur a corrigé « {item["title"]} » : {score:g}/100. Ouvre ta séance pour voir les explications détaillées.',url_for('tutor_sessions')+f'#session-{session_id}',f'session-homework-graded:{assessment_id}:{stamp}')
+    if row['status'] in ('awaiting_confirmation','disputed'):
+        report=generate_tutor_session_report(c,session_id)
+        if report:
+            notify_owner_action(c,f'session-report-update-grade:{assessment_id}:{stamp}','Devoir corrigé — recommandation actualisée',f'La copie du devoir #{assessment_id} de la séance #{session_id} a été notée {score:g}/100. Recommandation Bot Campus actualisée : {report["details"]["settlement_recommendation"]["percent"]} %.',url_for('owner_commerce')+'#sessions')
+    log_action('tutor_session_homework_graded','tutor_session_assessment',assessment_id,f'score={score:g}; student={row["student_id"]}')
+    c.commit(); flash('Note et explications enregistrées. L’élève a reçu une notification.','success'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+
+
+@app.route('/tutor-sessions/<int:session_id>/assessments/<int:assessment_id>/file/<file_kind>')
+@roles_required('learner','teacher','owner')
+def tutor_session_assessment_file(session_id,assessment_id,file_kind):
+    c=get_db(); row=c.execute('SELECT * FROM tutor_sessions WHERE id=?',(session_id,)).fetchone()
+    if not row: abort(404)
+    if g.user['role']!='owner' and g.user['id'] not in (row['student_id'],row['tutor_id']): abort(403)
+    item=c.execute('SELECT * FROM tutor_session_assessment_items WHERE id=? AND session_id=?',(assessment_id,session_id)).fetchone()
+    if not item: abort(404)
+    if file_kind=='assignment': stored=item['attachment_stored']; original=item['attachment_original']; mime=item['attachment_mime']
+    elif file_kind=='submission':
+        sub=c.execute('SELECT * FROM tutor_session_assessment_item_submissions WHERE item_id=? AND student_id=?',(assessment_id,row['student_id'])).fetchone()
+        if not sub: abort(404)
+        stored=sub['attachment_stored']; original=sub['attachment_original']; mime=sub['attachment_mime']
+    else: abort(404)
+    if not stored: abort(404)
+    path=PRIVATE_UPLOADS/stored
+    if not path.is_file(): abort(404)
+    response=send_file(path,mimetype=mime or 'application/octet-stream',as_attachment=request.args.get('download')=='1',download_name=original or 'devoir',conditional=True)
+    response.headers['X-Content-Type-Options']='nosniff'
+    response.headers['Cache-Control']='private, no-store'
+    return response
 
 
 @app.route('/api/tutor-sessions/<int:session_id>/status')
@@ -7823,20 +8205,26 @@ def tutor_session_voice_signals(session_id):
     return jsonify({'ok':True,'closed':False,'signals':out,'next_id':max([after_id]+[r['id'] for r in rows])})
 
 
-def _return_session_escrow(c, row, reason):
-    """Return an unearned session allocation to the active monthly pot, otherwise to the student's wallet."""
-    amount=max(0,int(row['escrow_tokens'] or 0))
+def _return_session_amount(c, row, amount, reason):
+    """Return a precise, non-earned token amount to the active monthly pot or student's wallet."""
+    amount=max(0,int(amount or 0))
     subscription_id=row['subscription_id'] if 'subscription_id' in row.keys() else None
     if subscription_id:
         sub=c.execute("SELECT id,status FROM tutor_monthly_subscriptions WHERE id=? AND student_id=?",(subscription_id,row['student_id'])).fetchone()
         if sub and sub['status']=='active':
-            c.execute('UPDATE tutor_monthly_subscriptions SET monthly_escrow_tokens=monthly_escrow_tokens+?,updated_at=? WHERE id=?',(amount,now(),subscription_id))
+            if amount:
+                c.execute('UPDATE tutor_monthly_subscriptions SET monthly_escrow_tokens=monthly_escrow_tokens+?,updated_at=? WHERE id=?',(amount,now(),subscription_id))
             append_session_journal(c,row['id'],None,'system','Montant rendu à la caisse mensuelle',f'{amount} jetons réalloués au programme #{subscription_id}. Motif : {reason}.')
             return 'subscription'
     if amount:
         c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(amount,row['student_id']))
-        c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(row['student_id'],amount,'tutor_session_refund','tutor_session',row['id'],now()))
+        c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(row['student_id'],amount,'tutor_session_partial_refund' if amount<int(row['escrow_tokens'] or 0) else 'tutor_session_refund','tutor_session',row['id'],now()))
     return 'wallet'
+
+
+def _return_session_escrow(c, row, reason):
+    """Return the entire unearned escrow; kept as a compatibility wrapper for older paths."""
+    return _return_session_amount(c,row,max(0,int(row['escrow_tokens'] or 0)),reason)
 
 
 @app.route('/tutor-sessions/<int:session_id>/action', methods=['POST'])
@@ -7902,10 +8290,6 @@ def tutor_session_action(session_id):
                 c.rollback(); flash('Ta fin de séance est déjà enregistrée.','info'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
             if row['pedagogical_stage'] not in ('live','assessment','review'):
                 c.rollback(); flash('Cette séance ne peut plus être terminée depuis ce statut.','warning'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
-            if g.user['id']==row['tutor_id']:
-                own_entries=c.execute("SELECT COUNT(*) FROM tutor_session_journal WHERE session_id=? AND author_id=? AND entry_type<>'system'",(session_id,g.user['id'])).fetchone()[0]
-                if own_entries<1:
-                    c.rollback(); flash('Avant de terminer, le tuteur doit ajouter au moins une entrée au journal : sujet travaillé, exercices ou acquis.','warning'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
             end_stamp=now()
             append_session_journal(c,session_id,g.user['id'],'system','Fin déclarée par le participant',f"{g.user['display_name']} a déclaré la fin de sa séance à {end_stamp}.")
             c.execute(f'UPDATE tutor_sessions SET {col}=? WHERE id=?',(end_stamp,session_id))
@@ -7923,7 +8307,49 @@ def tutor_session_action(session_id):
                 for uid in (row['student_id'],row['tutor_id']): create_notification(c,uid,'tutor_session_confirmation','Confirmation de fin de séance requise','Le salon est fermé. Confirme si la séance a réellement eu lieu. Le paiement au tuteur ne sera débloqué qu’après le contrôle du propriétaire.',url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-confirm:{session_id}:{uid}')
             else:
                 create_notification(c,other,'tutor_session_participant_finished','Un participant a terminé sa séance',f'{g.user["display_name"]} a terminé. Termine également la séance pour fermer le salon et ouvrir les confirmations.',url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-one-ended:{session_id}:{other}')
-        elif action in ('confirm_yes','confirm_no') and row['status']=='awaiting_confirmation':
+        elif action=='submit_checklist' and row['status']=='awaiting_confirmation' and row['checklist_flow']=='modern':
+            # Independent yes/no questionnaire. Never include the other participant's answers in the response.
+            existing=c.execute('SELECT COUNT(*) FROM tutor_session_checklist_answers WHERE session_id=? AND user_id=?',(session_id,g.user['id'])).fetchone()[0]
+            if existing:
+                c.rollback(); flash('Ton questionnaire a déjà été envoyé. Les réponses restent privées vis-à-vis de l’autre participant.','info'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+            role='teacher' if int(g.user['id'])==int(row['tutor_id']) else 'learner'
+            questions=session_checklist_questions(row,role)
+            answers={}
+            for key,label in questions:
+                raw=request.form.get('check_'+key,'')
+                if raw not in ('yes','no'):
+                    c.rollback(); flash('Réponds par Oui ou Non à chaque question avant de transmettre le questionnaire.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+                answers[key]=1 if raw=='yes' else 0
+            stamp=now()
+            c.executemany('INSERT INTO tutor_session_checklist_answers(session_id,user_id,criterion_key,answer,answered_at) VALUES(?,?,?,?,?)',
+                [(session_id,g.user['id'],key,value,stamp) for key,value in answers.items()])
+            overall=answers.get('session_happened',0)
+            confirm_col='tutor_confirm' if role=='teacher' else 'student_confirm'
+            c.execute(f'UPDATE tutor_sessions SET {confirm_col}=? WHERE id=?',(overall,session_id))
+            append_session_journal(c,session_id,None,'system','Questionnaire individuel enregistré',f'Le questionnaire privé du participant {"tuteur" if role=="teacher" else "élève"} a été enregistré. Les réponses détaillées sont masquées à l’autre participant et accessibles au propriétaire dans le rapport de contrôle.')
+            refreshed=c.execute('SELECT * FROM tutor_sessions WHERE id=?',(session_id,)).fetchone()
+            answer_map=_session_checklist_answers(c,session_id)
+            tutor_keys={key for key,_ in session_checklist_questions(refreshed,'teacher')}
+            student_keys={key for key,_ in session_checklist_questions(refreshed,'learner')}
+            tutor_complete=tutor_keys.issubset(set(answer_map.get(int(row['tutor_id']),{})))
+            student_complete=student_keys.issubset(set(answer_map.get(int(row['student_id']),{})))
+            create_notification(c,other,'tutor_session_checklist','Questionnaire de fin de séance enregistré',f'L’autre participant a transmis son questionnaire privé pour la séance #{session_id}. Tes réponses restent indépendantes et ne sont pas affichées à l’autre personne.',url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-checklist:{session_id}:{other}:{g.user["id"]}')
+            if tutor_complete and student_complete:
+                report=generate_tutor_session_report(c,session_id)
+                refreshed=c.execute('SELECT * FROM tutor_sessions WHERE id=?',(session_id,)).fetchone()
+                both_happened=(refreshed['student_confirm']==1 and refreshed['tutor_confirm']==1)
+                decision='awaiting_owner_release' if both_happened and not report['missing'] else 'needs_owner_review'
+                title='Rapport de séance prêt — décision du propriétaire requise'
+                body=f'Les questionnaires indépendants des deux participants sont enregistrés pour la séance #{session_id}. Rapport Bot Campus : {report["summary"]}'
+                note=report['summary'] + (' Contrôles à examiner : ' + '; '.join(report['missing']) if report['missing'] else '')
+                c.execute("UPDATE tutor_sessions SET status='disputed',owner_decision=?,owner_note=? WHERE id=?",(decision,note,session_id))
+                c.execute("UPDATE tutor_session_reports SET owner_status='pending' WHERE session_id=?",(session_id,))
+                notify_owner_action(c,f'tutor-session-owner-review:{session_id}',title,body,url_for('owner_commerce')+'#sessions')
+                for uid in (refreshed['student_id'],refreshed['tutor_id']):
+                    create_notification(c,uid,'tutor_session_owner_review','Rapport transmis au propriétaire','Les deux questionnaires ont été enregistrés. Bot Campus a transmis le dossier au propriétaire ; tu ne peux pas consulter les réponses privées de l’autre participant.',url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-owner-review:{session_id}:{uid}')
+            else:
+                create_notification(c,other,'tutor_session_checklist_waiting','Questionnaire en attente de la seconde réponse','Ton questionnaire individuel est enregistré. La vérification complète sera transmise au propriétaire lorsque l’autre participant aura aussi répondu.',url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-checklist-waiting:{session_id}:{other}')
+        elif action in ('confirm_yes','confirm_no') and row['status']=='awaiting_confirmation' and row['checklist_flow']!='modern':
             val=1 if action=='confirm_yes' else 0; col='student_confirm' if g.user['id']==row['student_id'] else 'tutor_confirm'
             if row[col] is not None: c.rollback(); flash('Ta réponse est déjà enregistrée.','info'); return redirect(url_for('tutor_sessions'))
             c.execute(f'UPDATE tutor_sessions SET {col}=? WHERE id=?',(val,session_id))
@@ -7966,9 +8392,9 @@ def owner_resolve_tutor_session(session_id):
     c=get_db(); decision=request.form.get('decision'); note=request.form.get('note','').strip()[:500]
     verify_custom=request.form.get('additional_criteria_verified')=='1'
     override_requested=request.form.get('override_conditions')=='1'
-    if decision not in ('pay_tutor','refund_student'): abort(400)
-    if len(note)<5:
-        flash('Ajoute un motif de décision d’au moins 5 caractères pour conserver une trace d’audit.','danger')
+    if decision not in ('pay_tutor','partial_payout','refund_student'): abort(400)
+    if len(note)<5 or (decision=='partial_payout' and len(note)<10):
+        flash('Ajoute un motif précis : 5 caractères minimum, et 10 pour confirmer le paiement partiel recommandé par Bot Campus.','danger')
         return redirect(url_for('owner_commerce')+'#sessions')
     try:
         c.execute('BEGIN IMMEDIATE')
@@ -7979,11 +8405,44 @@ def owner_resolve_tutor_session(session_id):
         if transaction_is_held(c,'tutor_session',session_id):
             c.rollback(); flash('Cette séance est bloquée dans Gouvernance & sécurité. Libère le blocage avant de décider.','warning')
             return redirect(url_for('owner_governance')+'#transactions')
-        # Custom/free-text criteria are reviewed by a human; checking the box applies only to this audited decision.
-        missing_requirements=session_pedagogy_check(c,session_id,additional_criteria_verified=verify_custom)
-        confirmations_ok=(row['student_confirm']==1 and row['tutor_confirm']==1)
+        checklists_complete=True
+        if row['checklist_flow']=='modern':
+            answers=_session_checklist_answers(c,session_id)
+            expected_t={key for key,_ in session_checklist_questions(row,'teacher')}
+            expected_s={key for key,_ in session_checklist_questions(row,'learner')}
+            checklists_complete = expected_t.issubset(set(answers.get(int(row['tutor_id']),{}))) and expected_s.issubset(set(answers.get(int(row['student_id']),{})))
+            if not checklists_complete and decision=='partial_payout':
+                c.rollback(); flash('Le paiement partiel calculé par Bot Campus exige les deux questionnaires privés complets. En cas d’absence de réponse, tu peux rembourser l’élève ou autoriser un paiement total avec dérogation documentée.','danger')
+                return redirect(url_for('owner_commerce')+'#sessions')
+            if not checklists_complete and decision=='pay_tutor' and not override_requested:
+                c.rollback(); flash('Les deux questionnaires privés ne sont pas complets. Pour payer malgré cette absence, coche la dérogation explicite et indique un motif détaillé ; le remboursement reste possible.','danger')
+                return redirect(url_for('owner_commerce')+'#sessions')
+        if verify_custom and (row['additional_criteria'] or '').strip():
+            c.execute('UPDATE tutor_sessions SET additional_criteria_verified=1 WHERE id=?',(session_id,))
+        missing_requirements=session_pedagogy_check(c,session_id)
+        confirmations_ok=True
+        if row['student_confirm'] != 1 or row['tutor_confirm'] != 1:
+            confirmations_ok=False
         override_used=bool(missing_requirements or not confirmations_ok)
-        if decision=='pay_tutor':
+        recommendation=calculate_session_settlement_recommendation(c,session_id)
+        escrow=max(0,int(row['escrow_tokens'] or 0))
+        if decision=='partial_payout':
+            if not 0 < int(recommendation['percent']) < 100 or not 0 < int(recommendation['recommended_tokens']) < escrow:
+                c.rollback(); flash('Le bot ne propose pas de montant partiel significatif pour cette séance. Examine le rapport, puis choisis un paiement complet justifié ou le remboursement.','warning')
+                return redirect(url_for('owner_commerce')+'#sessions')
+            gross_earned=int(recommendation['recommended_tokens'])
+            pct=float(setting_value('commercial_commission_percent','0'))
+            commission=min(gross_earned,int(round(gross_earned*pct/100)))
+            net_tutor=gross_earned-commission
+            refund_amount=escrow-gross_earned
+            refund_target=_return_session_amount(c,row,refund_amount,'solde non gagné après paiement partiel recommandé par Bot Campus')
+            status='settled'
+            title_tutor='Paiement partiel de séance confirmé'
+            body_tutor=f'Le propriétaire a confirmé le paiement partiel recommandé par Bot Campus : {recommendation["percent"]} % de la caisse, soit {gross_earned} jetons bruts, commission {commission}, montant net crédité {net_tutor} jeton(s). Motif : {note}'
+            title_student='Remboursement partiel de ta séance confirmé'
+            returned_to='la caisse de ton programme mensuel' if refund_target=='subscription' else 'ton portefeuille'
+            body_student=f'Bot Campus a proposé et le propriétaire a confirmé un paiement partiel du tuteur de {recommendation["percent"]} % ({gross_earned} jetons bruts sur {escrow}). Le solde de {refund_amount} jeton(s) a été automatiquement rendu à {returned_to}. Motif : {note}'
+        elif decision=='pay_tutor':
             restriction=wallet_restriction(c,row['tutor_id'])
             if restriction:
                 c.rollback(); flash('Paiement au tuteur interdit : '+restriction,'danger')
@@ -7991,44 +8450,58 @@ def owner_resolve_tutor_session(session_id):
             if override_used and not override_requested:
                 c.rollback()
                 why=[]
-                if not confirmations_ok: why.append('les deux confirmations ne sont pas positives')
+                if not confirmations_ok: why.append('les confirmations globales ne sont pas toutes positives')
                 if missing_requirements: why.append('des critères pédagogiques restent incomplets')
-                flash('Pour payer malgré l’exception, coche « Autoriser malgré les conditions incomplètes » et explique le motif (au moins 10 caractères). État : '+ '; '.join(why)+'.','danger')
+                flash('Pour payer la totalité malgré les exceptions, coche la dérogation explicite et explique le motif (au moins 10 caractères). État : '+ '; '.join(why)+'.','danger')
                 return redirect(url_for('owner_commerce')+'#sessions')
             if override_used and len(note)<10:
                 c.rollback(); flash('Le motif d’une dérogation de paiement doit contenir au moins 10 caractères.','danger')
                 return redirect(url_for('owner_commerce')+'#sessions')
+            gross_earned=escrow
             pct=float(setting_value('commercial_commission_percent','0'))
-            escrow=max(0,int(row['escrow_tokens'] or 0))
-            commission=min(escrow,int(round(escrow*pct/100)))
-            amount=escrow-commission
-            c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(amount,row['tutor_id']))
-            if amount:
-                c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(row['tutor_id'],amount,'tutor_session_owner_award','tutor_session',session_id,now()))
-            if commission:
-                record_platform_event(c,f'session-commission:{session_id}','platform_commission_tokens','tutor_session',session_id,row['tutor_id'],commission,commission*setting_int('token_price_fcfa',100),f'Commission validée par le propriétaire sur la séance #{session_id}.')
-            status='settled'
-            body=f'Le propriétaire a débloqué {amount} jetons pour le tuteur après examen. {note}'
-            title='Paiement de la séance autorisé par le propriétaire'
+            commission=min(gross_earned,int(round(gross_earned*pct/100)))
+            net_tutor=gross_earned-commission
+            refund_amount=0; refund_target='none'; status='settled'
+            title_tutor='Paiement de séance autorisé par le propriétaire'
+            body_tutor=f'Le propriétaire a autorisé le paiement complet : {gross_earned} jetons bruts, commission {commission}, montant net crédité {net_tutor} jeton(s). {note}'
+            title_student='Décision de règlement de ta séance'
+            body_student=f'Le propriétaire a autorisé le paiement complet du tuteur pour la séance #{session_id}. Aucun remboursement n’est dû sur cette décision. Motif : {note}'
         else:
-            refund_target=_return_session_escrow(c,row,'décision de remboursement par le propriétaire')
+            gross_earned=0; commission=0; net_tutor=0; refund_amount=escrow
+            refund_target=_return_session_amount(c,row,refund_amount,'décision de remboursement par le propriétaire')
             status='refunded'
-            body=('Le propriétaire a décidé le remboursement. Les jetons ont été rendus à la caisse de ton programme mensuel.' if refund_target=='subscription' else 'Le propriétaire a décidé le remboursement. Les jetons ont été rendus à ton portefeuille.') + f' Motif : {note}'
-            title='Remboursement de la séance décidé par le propriétaire'
+            title_tutor='Décision de remboursement de la séance'
+            body_tutor=f'Le propriétaire a décidé le remboursement de la caisse de la séance #{session_id} à l’élève. Aucun jeton n’a été versé au tuteur. Motif : {note}'
+            title_student='Remboursement de la séance décidé par le propriétaire'
+            returned_to='la caisse de ton programme mensuel' if refund_target=='subscription' else 'ton portefeuille'
+            body_student=f'Le propriétaire a décidé le remboursement de {refund_amount} jeton(s). Les jetons ont été rendus à {returned_to}. Motif : {note}'
+        if net_tutor:
+            restriction=wallet_restriction(c,row['tutor_id'])
+            if restriction:
+                c.rollback(); flash('Paiement au tuteur interdit : '+restriction,'danger')
+                return redirect(url_for('owner_governance')+'#transactions')
+            c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(net_tutor,row['tutor_id']))
+            c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(row['tutor_id'],net_tutor,'tutor_session_partial_award' if decision=='partial_payout' else 'tutor_session_owner_award','tutor_session',session_id,now()))
+        if commission:
+            record_platform_event(c,f'session-commission:{session_id}','platform_commission_tokens','tutor_session',session_id,row['tutor_id'],commission,commission*setting_int('token_price_fcfa',100),f'Commission sur le montant gagné {gross_earned} jetons de la séance #{session_id}.')
         if verify_custom and (row['additional_criteria'] or '').strip():
             c.execute('UPDATE tutor_sessions SET additional_criteria_verified=1 WHERE id=?',(session_id,))
-        c.execute("UPDATE tutor_sessions SET status=?,closed_at=?,owner_decision=?,owner_note=?,owner_override=?,owner_override_reason=? WHERE id=? AND status IN ('awaiting_confirmation','disputed')",
-                  (status,now(),decision,note,int(override_used),note if override_used else '',session_id))
-        c.execute("UPDATE tutor_session_reports SET owner_status=?,reviewed_by=?,reviewed_at=?,owner_note=? WHERE session_id=?",('paid' if decision=='pay_tutor' else 'refunded',g.user['id'],now(),note,session_id))
-        append_session_journal(c,session_id,g.user['id'],'system','Décision de règlement par le propriétaire',
-            f'Décision : {"paiement du tuteur" if decision=="pay_tutor" else "remboursement de l’élève"}. Dérogation aux critères/confirmations : {"oui" if override_used else "non"}. Critères manquants au moment de la décision : {"; ".join(missing_requirements) if missing_requirements else "aucun"}. Motif : {note}')
-        record_platform_event(c,f'tutor-session-owner-settlement:{session_id}', 'tutor_session_'+('payout' if decision=='pay_tutor' else 'refund'), 'tutor_session',session_id,row['tutor_id'] if decision=='pay_tutor' else row['student_id'],tokens_delta=amount if decision=='pay_tutor' else 0,description=f'{title}; override={int(override_used)}; note={note}')
-        for uid in (row['student_id'],row['tutor_id']):
-            create_notification(c,uid,'tutor_session_owner_decision',title,body,url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-owner-decision:{session_id}:{uid}')
-        log_action('tutor_session_owner_settlement','tutor_session',session_id,f'{decision}; override={int(override_used)}; missing={" | ".join(missing_requirements)}; note={note}')
-        c.commit(); flash('Décision enregistrée. Le règlement ne peut plus être appliqué une seconde fois.','success')
+        settlement_ratio=(gross_earned/escrow) if escrow else 0.0
+        c.execute("UPDATE tutor_sessions SET status=?,closed_at=?,owner_decision=?,owner_note=?,owner_override=?,owner_override_reason=?,escrow_tokens=0,tutor_payout_tokens=?,student_refund_tokens=?,settlement_ratio=? WHERE id=? AND status IN ('awaiting_confirmation','disputed')",
+            (status,now(),decision,note,int(override_used or decision=='partial_payout'),note if (override_used or decision=='partial_payout') else '',gross_earned,refund_amount,settlement_ratio,session_id))
+        c.execute("UPDATE tutor_session_reports SET owner_status=?,reviewed_by=?,reviewed_at=?,owner_note=? WHERE session_id=?",('paid' if decision in ('pay_tutor','partial_payout') else 'refunded',g.user['id'],now(),note,session_id))
+        append_session_journal(c,session_id,None,'system','Décision de règlement par le propriétaire',
+            f'Décision : {decision}. Bot Campus : recommandation {recommendation["percent"]} %, montant brut gagné {gross_earned}/{escrow}, commission {commission}, net tuteur {net_tutor}, remboursement automatique {refund_amount}. Critères manquants : {"; ".join(missing_requirements) if missing_requirements else "aucun"}. Motif : {note}')
+        if net_tutor:
+            record_platform_event(c,f'tutor-session-owner-payout:{session_id}','tutor_session_'+('partial_payout' if decision=='partial_payout' else 'payout'),'tutor_session',session_id,row['tutor_id'],tokens_delta=net_tutor,description=f'{title_tutor}; gross={gross_earned}; commission={commission}; net={net_tutor}; note={note}')
+        if refund_amount:
+            record_platform_event(c,f'tutor-session-owner-refund:{session_id}','tutor_session_partial_refund' if decision=='partial_payout' else 'tutor_session_refund','tutor_session',session_id,row['student_id'],tokens_delta=refund_amount,description=f'{title_student}; refund={refund_amount}; destination={refund_target}; note={note}')
+        create_notification(c,row['tutor_id'],'tutor_session_owner_decision',title_tutor,body_tutor,url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-owner-decision:{session_id}:{row["tutor_id"]}')
+        create_notification(c,row['student_id'],'tutor_session_owner_decision',title_student,body_student,url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-owner-decision:{session_id}:{row["student_id"]}')
+        log_action('tutor_session_owner_settlement','tutor_session',session_id,f'{decision}; recommendation={recommendation["percent"]}%; gross={gross_earned}; net={net_tutor}; refund={refund_amount}; override={int(override_used)}; missing={" | ".join(missing_requirements)}; note={note}')
+        c.commit(); flash(f'Décision enregistrée : {net_tutor} jeton(s) net(s) pour le tuteur et {refund_amount} jeton(s) rendus à l’élève.' if decision!='refund_student' else f'Remboursement de {refund_amount} jeton(s) enregistré.', 'success')
     except sqlite3.Error:
-        c.rollback(); flash('Erreur de règlement du litige. Aucun changement n’a été confirmé.','danger')
+        c.rollback(); flash('Erreur de règlement du dossier. Aucun changement n’a été confirmé.','danger')
     return redirect(url_for('owner_commerce')+'#sessions')
 
 @app.route('/teacher/courses/<int:course_id>/permanent-listing', methods=['POST'])

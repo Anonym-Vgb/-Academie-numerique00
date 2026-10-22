@@ -1,4 +1,4 @@
-# Campus Numérique — version 1.5.4 (version de travail)
+# Campus Numérique — version 1.5.7 (version de travail)
 
 Campus Numérique est une plateforme académique Flask destinée aux élèves, aux tuteurs et au propriétaire du campus. Cette livraison prépare les fonctionnalités commerciales tout en laissant le **mode commercial désactivé par défaut**.
 
@@ -32,7 +32,12 @@ Le contrôleur s’exécute périodiquement environ chaque minute lorsque le pro
 - Salon privé pour chaque séance de tutorat payante, avec messages, pièces jointes photo/vidéo, appel vocal WebRTC pendant le créneau réservé, certification du propriétaire et export CSV du journal pédagogique et des échanges. Le tuteur perd ses droits de salon à l’échéance ; les ressources de l’élève restent accessibles pendant 72 heures.
 - Cours permanents avec vidéo de présentation obligatoire, prévisualisation du contenu et du prix avant achat ; les contenus payants doivent être certifiés avant publication.
 - Dépôt de réclamations, dossiers de jugement à partir de signalements multiples et examen réservé au propriétaire.
-- Contrôle pédagogique avant paiement : mini-cours, présence d’une activité du tuteur dans le journal et le chat, évaluation publiée et devoir d’au moins 10 questions complètes ; un règlement est bloqué si un prérequis manque.
+- Préparation de séances avec évaluations QCM/choix multiple, glisser-déposer (réordonner des éléments) et réponses courtes, en conservant l’ancien format pour compatibilité.
+- Les évaluations sont interactives ; seuls les devoirs acceptent aussi un énoncé PDF/image sans questions interactives. Les élèves peuvent rendre une copie PDF/image pour un devoir. Le tuteur attribue une note sur 100 et doit fournir une explication avant que cette copie soit considérée comme corrigée.
+- En fin de séance, le tuteur et l’élève répondent séparément à des questions oui/non par boutons. Chacun voit ses propres réponses, jamais celles de l’autre ; Bot Campus envoie un rapport privé au propriétaire, avec les écarts et critères non remplis.
+- Barème transparent de paiement partiel Bot Campus : pondération des devoirs à 60 % par défaut, réglable par le propriétaire entre 10 et 90 %. Exemple : sur une caisse de 10 jetons, si l’unique devoir exigé n’a pas été fourni et que tous les autres groupes de critères sont remplis, le bot recommande 4 jetons bruts au tuteur et 6 jetons de remboursement à l’élève. Une copie non remise par l’élève n’est pas, à elle seule, considérée comme un manquement du tuteur.
+- Le bot ne transfère jamais l’argent/les jetons de sa propre initiative : le propriétaire examine le rapport et valide le paiement complet, partiel ou le remboursement. Après validation d’un paiement partiel, le solde est automatiquement rendu à la caisse du programme mensuel actif de l’élève ou à son portefeuille, selon le cas ; l’élève et le tuteur reçoivent des notifications, et la décision est journalisée.
+- Console commerciale du propriétaire avec thème high-tech sombre, accents néon et rapport de règlement détaillé.
 - Laboratoires numériques et expériences pédagogiques.
 
 ## Base de données
@@ -61,7 +66,7 @@ Le paramètre `commercial_mode` est à `0` par défaut. Le propriétaire peut l�
 
 Les recharges demandent l’un des deux parcours : préparer un transfert puis joindre le reçu, ou joindre immédiatement la preuve d’un transfert déjà effectué. Une capture d’écran n’est jamais traitée comme une confirmation bancaire : le propriétaire doit contrôler le crédit réel dans l’historique officiel Orange Money avant d’attribuer les jetons. L’intégration automatique de paiement n’est pas active dans cette livraison.
 
-Lors d’une séance, les jetons de l’élève sont réservés en caisse. Après acceptation, chaque participant indique la fin, puis répond à la confirmation : deux réponses positives règlent le tuteur, deux réponses négatives remboursent l’élève, des réponses contradictoires ouvrent un litige traité par le propriétaire. Le système conserve les historiques et l’audit des règlements.
+Lors d’une séance, les jetons de l’élève sont réservés en caisse. Après la séance, le tuteur et l’élève répondent individuellement aux questionnaires pédagogiques oui/non. Leurs réponses ne sont pas divulguées l’un à l’autre ; Bot Campus compare les déclarations et adresse le rapport au propriétaire. Dans les nouvelles séances, un règlement reste une décision explicite du propriétaire : paiement complet, paiement partiel recommandé par le barème, ou remboursement. Le paiement partiel crédite le tuteur après commission et rend le solde non gagné à l’élève ; les deux personnes sont notifiées et le journal d’audit conserve la recommandation, la décision et les montants. Les séances anciennes conservent leur parcours historique de confirmation.
 
 ## Version et tests
 

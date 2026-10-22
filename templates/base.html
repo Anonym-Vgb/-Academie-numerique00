@@ -20,8 +20,27 @@
     @media(max-width:700px){.campus-live-indicator{padding:.35rem}.campus-live-indicator .live-label{display:none}}
   </style>
   <title>{% block title %}Campus Numérique — Apprendre, pratiquer, progresser{% endblock %}</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=1.5.5">
-  {% if current_user and current_user.status=='approved' %}<link rel="stylesheet" href="{{ url_for('static', filename='governance.css') }}?v=1.5.5">{% endif %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=1.5.7">
+  {% if current_user and current_user.status=='approved' %}<link rel="stylesheet" href="{{ url_for('static', filename='governance.css') }}?v=1.5.7">{% endif %}
+  {% if current_user and current_user.role=='owner' and request.endpoint in ['owner_commerce','owner_commerce_tracking'] %}<link rel="stylesheet" href="{{ url_for('static', filename='owner_hacker.css') }}?v=1.5.7">{% endif %}
+  <style>
+    .session-checklist-form,.checklist-question,.interactive-question{border:1px solid var(--line,#dce4ef);border-radius:13px;padding:.9rem;margin:.7rem 0;min-width:0}
+    .checklist-question legend,.interactive-question legend{padding:0 .35rem;font-weight:700}
+    .checklist-answer-buttons,.qcm-options{display:flex;flex-wrap:wrap;gap:.6rem;margin-top:.55rem}
+    .checklist-answer-buttons label,.qcm-options label{position:relative;display:inline-flex;align-items:center;gap:.45rem;cursor:pointer}
+    .checklist-answer-buttons input,.qcm-options input{accent-color:#0b8f70}
+    .checklist-answer-buttons span,.qcm-options span{display:inline-flex;border:1px solid var(--line,#dce4ef);border-radius:10px;padding:.55rem .8rem;background:var(--surface,#fff)}
+    .checklist-answer-buttons input:checked+span,.qcm-options input:checked+span{border-color:#0b8f70;box-shadow:0 0 0 2px #0b8f7025}
+    .drag-sort-list{padding-left:0;list-style:none;display:grid;gap:.45rem}
+    .drag-sort-list li{display:flex;align-items:center;gap:.5rem;border:1px solid var(--line,#dce4ef);border-radius:9px;padding:.5rem;background:var(--surface,#fff);cursor:grab}
+    .drag-sort-list li.is-dragging{opacity:.48}.drag-grip{font-size:1.3rem;color:var(--muted,#667085)}.drag-sort-label{flex:1}
+    .inline-check{display:inline-flex;align-items:center;gap:.35rem}.homework-grading-card{border-style:dashed}
+    .announcement-popup-overlay{position:fixed;inset:0;z-index:1200;background:rgba(4,13,28,.72);display:grid;place-items:center;padding:1rem;backdrop-filter:blur(5px)}
+    .announcement-popup{width:min(620px,100%);max-height:82vh;overflow:auto;background:var(--surface,#fff);color:var(--text,#10233f);border:1px solid #6cbcff;border-radius:20px;box-shadow:0 24px 80px #0006;padding:1.4rem}
+    .announcement-popup h2{margin:.25rem 0 .75rem}.announcement-popup-body{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}.announcement-popup-actions{display:flex;justify-content:flex-end;gap:.6rem;flex-wrap:wrap;margin-top:1.25rem}
+    .toast-announcement{border-left:4px solid #7c3aed}.toast-bot{border-left:4px solid #00c2a8}.toast-owner{border-left:4px solid #f59e0b}.toast-user{border-left:4px solid #3789e8}.toast-session{border-left:4px solid #dc7b28}
+    @media(prefers-reduced-motion:reduce){.drag-sort-list li,.announcement-popup,.toast-item{animation:none!important;transition:none!important}}
+  </style>
   {% if current_user and current_user.status=='approved' %}
   <style>html.cn-tab-check body{visibility:hidden!important}</style>
   <script>
@@ -55,7 +74,7 @@
   </script>
   {% endif %}
 </head>
-<body class="{% if current_user and current_user.status=='approved' %}authenticated-layout{% endif %}">
+<body class="{% if current_user and current_user.status=='approved' %}authenticated-layout{% endif %}{% if current_user and current_user.role=='owner' and request.endpoint in ['owner_commerce','owner_commerce_tracking'] %} owner-hacker-theme{% endif %}">
 <a class="skip-link" href="#main-content">Aller au contenu principal</a>
 <header class="topbar">
   <a class="brand" href="{{ url_for('index') }}" aria-label="Campus Numérique, accueil">
@@ -375,6 +394,21 @@
    window.__campusLiveReloadTimer=setTimeout(()=>window.location.reload(),220);
  });}
  {% endif %}
+ window.vcAnnouncementModal=function(data){
+   if(!data||!data.title||document.querySelector('.announcement-popup-overlay'))return;
+   const overlay=document.createElement('div');overlay.className='announcement-popup-overlay';overlay.setAttribute('role','presentation');
+   const dialog=document.createElement('section');dialog.className='announcement-popup';dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');dialog.setAttribute('aria-labelledby','announcement-popup-title');
+   const badge=document.createElement('p');badge.className='eyebrow';badge.textContent='ANNONCE OFFICIELLE DU CAMPUS';
+   const title=document.createElement('h2');title.id='announcement-popup-title';title.textContent=String(data.title);
+   const body=document.createElement('div');body.className='announcement-popup-body';body.textContent=String(data.body||'');
+   const actions=document.createElement('div');actions.className='announcement-popup-actions';
+   const close=document.createElement('button');close.type='button';close.className='button secondary';close.textContent='Fermer';
+   const dismiss=()=>{overlay.remove();document.removeEventListener('keydown',onKey);};
+   const onKey=e=>{if(e.key==='Escape')dismiss();};close.addEventListener('click',dismiss);overlay.addEventListener('click',e=>{if(e.target===overlay)dismiss();});document.addEventListener('keydown',onKey);
+   actions.append(close);
+   const href=String(data.url||'');if(href.startsWith('/')&&!href.startsWith('//')){const link=document.createElement('a');link.className='button primary';link.href=href;link.textContent='Voir l’annonce';actions.append(link);}
+   dialog.append(badge,title,body,actions);overlay.append(dialog);document.body.append(overlay);close.focus();
+ };
  window.vcToast=function(message,type='info',href=''){
    const region=document.getElementById('toast-region');if(!region)return;
    const item=document.createElement(href&&href.startsWith('/')&&!href.startsWith('//')?'a':'div');
@@ -396,7 +430,7 @@
  document.querySelectorAll('.flash-stack .flash').forEach((flash,index)=>{setTimeout(()=>{flash.classList.add('flash-fading');setTimeout(()=>flash.remove(),350)},5500+index*250)});
  document.addEventListener('click',e=>{if(!e.target.closest('.nav-group'))document.querySelectorAll('.nav-group[open]').forEach(d=>d.removeAttribute('open'))});
  {% if current_user and current_user.status=='approved' %}
- let lastNotice=null;async function refreshUnread(){try{const r=await fetch("{{ url_for('unread_counts') }}",{headers:{'Accept':'application/json'},cache:'no-store'});if(!r.ok)return;const d=await r.json();if(d.latest){if(lastNotice===null)lastNotice=Number(d.latest.id);else if(Number(d.latest.id)>lastNotice){const msg=[d.latest.title,d.latest.body].filter(Boolean).join(' — ');window.vcToast(msg||'Nouvelle activité sur Campus Numérique','info',d.latest.target_url||'');if(d.browser_enabled&&'Notification'in window&&Notification.permission==='granted'){try{const n=new Notification(d.latest.title,{body:d.latest.body||'Nouveau message sur Campus Numérique'});n.onclick=()=>{if(d.latest.target_url&&d.latest.target_url.startsWith('/')&&!d.latest.target_url.startsWith('//')){try{const u=new URL(d.latest.target_url,window.location.origin);if(u.origin!==window.location.origin)return;if(typeof activeTabToken==='string'&&activeTabToken)u.searchParams.set('tab_session',activeTabToken);window.location.href=u.pathname+u.search+u.hash}catch(_){}}}}catch(_){}}lastNotice=Number(d.latest.id)}}for(const [ids,value] of [[['message-count','sidebar-chat-count'],d.messages],[['notification-count','header-notification-count','sidebar-notification-count'],d.notifications]]){ids.forEach(id=>document.querySelectorAll('#'+id).forEach(el=>{el.textContent=value>99?'99+':String(value);el.hidden=!value}))}}catch(e){}}
+ let lastNotice=null;async function refreshUnread(){try{const r=await fetch("{{ url_for('unread_counts') }}",{headers:{'Accept':'application/json'},cache:'no-store'});if(!r.ok)return;const d=await r.json();if(d.latest){if(lastNotice===null)lastNotice=Number(d.latest.id);else if(Number(d.latest.id)>lastNotice){const msg=[d.latest.title,d.latest.body].filter(Boolean).join(' — ');const kind=String(d.latest.kind||'').toLowerCase(),title=String(d.latest.title||'');let tint='user';if(kind==='announcement')tint='announcement';else if(title.toLowerCase().startsWith('bot campus'))tint='bot';else if(kind==='approval_required'||kind.includes('owner'))tint='owner';else if(kind.startsWith('tutor_session')||kind.startsWith('session_'))tint='session';window.vcToast(msg||'Nouvelle activité sur Campus Numérique',tint,d.latest.target_url||'');if(kind==='announcement')window.vcAnnouncementModal({title:d.latest.title,body:d.latest.body,url:d.latest.target_url});if(d.browser_enabled&&'Notification'in window&&Notification.permission==='granted'){try{const n=new Notification(d.latest.title,{body:d.latest.body||'Nouveau message sur Campus Numérique'});n.onclick=()=>{if(d.latest.target_url&&d.latest.target_url.startsWith('/')&&!d.latest.target_url.startsWith('//')){try{const u=new URL(d.latest.target_url,window.location.origin);if(u.origin!==window.location.origin)return;if(typeof activeTabToken==='string'&&activeTabToken)u.searchParams.set('tab_session',activeTabToken);window.location.href=u.pathname+u.search+u.hash}catch(_){}}}}catch(_){}}lastNotice=Number(d.latest.id)}}for(const [ids,value] of [[['message-count','sidebar-chat-count'],d.messages],[['notification-count','header-notification-count','sidebar-notification-count'],d.notifications]]){ids.forEach(id=>document.querySelectorAll('#'+id).forEach(el=>{el.textContent=value>99?'99+':String(value);el.hidden=!value}))}}catch(e){}}
  const presenceToken={{ csrf_token()|tojson }};
  document.querySelectorAll('[data-complete-onboarding]').forEach(link=>link.addEventListener('click',async event=>{event.preventDefault();try{await fetch("{{ url_for('onboarding_complete') }}",{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json','X-CSRFToken':presenceToken},body:JSON.stringify({_csrf:presenceToken}),keepalive:true});}catch(_){}window.location.href=link.href;}));
  async function sendPresence(){try{const body=new URLSearchParams({_csrf:presenceToken,current_path:window.location.pathname});await fetch("{{ url_for('presence_heartbeat') }}",{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8','Accept':'application/json','X-CSRFToken':presenceToken},body:body.toString(),cache:'no-store',keepalive:true})}catch(e){}}
