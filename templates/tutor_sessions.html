@@ -11,6 +11,7 @@
   <h3>{{ s.subject }}</h3>
   <p>Élève : <strong>{{ s.student_name }}</strong> · Tuteur : <strong>{{ s.tutor_name }}</strong></p>
   <p>Durée prévue : {{ s.duration_hours }} h · Tarif en caisse : <strong>{{ s.price_tokens }} jetons</strong> ({{ s.price_tokens*token_price_fcfa }} FCFA indicatifs)</p>
+  <p><strong>Format :</strong> {{ {'video':'Appel vidéo en direct','audio':'Appel audio en direct','private_room':'Salon privé + appel audio/vidéo','video_private_room':'Appel vidéo + salon privé','audio_private_room':'Appel audio + salon privé'}.get(s.session_mode,'Appel vidéo en direct') }}{% if s.student_request_id %} · <a href="{{ url_for('tutor_market_requests') }}#request-{{ s.student_request_id }}">Issue d’une demande d’élève</a>{% endif %}</p>
   <p class="muted">Créée le {{ s.created_at }}{% if s.accepted_at %} · Acceptée le {{ s.accepted_at }}{% endif %}</p>
   {% if s.lesson_ends_at and s.status in ['in_progress','awaiting_confirmation','disputed','settled','refunded'] %}
   <div class="session-timing-strip panel" data-session-timing data-session-id="{{ s.id }}" data-stage="{{ s.pedagogical_stage }}" data-end-ts="{{ pedagogy[s.id].session_end_timestamp if pedagogy and s.id in pedagogy else '' }}" data-expiry-ts="{{ pedagogy[s.id].resources_expire_timestamp if pedagogy and s.id in pedagogy else '' }}" data-status-url="{{ url_for('tutor_session_status_api',session_id=s.id) }}">
@@ -20,24 +21,29 @@
     {% if current_user.role=='owner' and pedagogy[s.id].missing %}<details><summary>Conditions pédagogiques manquantes ({{ pedagogy[s.id].missing|length }})</summary><ul>{% for missing in pedagogy[s.id].missing %}<li>{{ missing }}</li>{% endfor %}</ul></details>{% endif %}
   </div>
   {% endif %}
-  {% if s.status=='requested' and current_user.id==s.tutor_id %}
-  <form method="post" action="{{ url_for('tutor_session_action',session_id=s.id) }}"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button class="button primary" name="action" value="accept">Accepter la séance</button><button class="button danger-button" name="action" value="reject">Refuser et rembourser</button></form>
+  {% if s.status=='requested' and current_user.id==s.tutor_id and not s.accepted_at %}
+  <form method="post" action="{{ url_for('tutor_session_action',session_id=s.id) }}" class="session-accept-form"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><label>Programmer le début de la séance<input type="datetime-local" name="scheduled_start_at" value="{{ s.scheduled_start_at[:16] if s.scheduled_start_at else default_session_start }}" min="{{ default_session_start }}" required></label><p class="muted">Après acceptation, tu pourras préparer le mini-cours, les deux évaluations et le devoir à l’avance. Le salon en direct et le chronomètre ne s’ouvriront qu’au bouton START, à l’heure programmée.</p><button class="button primary" name="action" value="accept">Accepter et programmer</button><button class="button danger-button" name="action" value="reject">Refuser et rembourser</button></form>
+  {% elif s.status=='requested' and current_user.id==s.tutor_id and s.accepted_at %}
+  <div class="notice success"><strong>Séance acceptée · préparation disponible</strong><span>Début prévu : {{ s.scheduled_start_label or s.scheduled_start_at }}. Prépare les ressources pédagogiques ci-dessous dès maintenant.</span></div>
+  {% if s.can_start %}<form method="post" action="{{ url_for('tutor_session_action',session_id=s.id) }}"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button class="button primary" name="action" value="start">▶ START — lancer la séance en direct</button></form>{% else %}<p class="muted">START sera autorisé à l’heure programmée. Tu peux préparer les documents avant.</p>{% endif %}
   {% elif s.status=='requested' and current_user.id==s.student_id %}
+  {% if s.accepted_at %}<div class="notice success"><strong>Ton tuteur a accepté</strong><span>Début prévu : {{ s.scheduled_start_label or s.scheduled_start_at }}. Tu recevras une notification lorsque le salon ouvrira.</span></div>{% else %}<p class="muted">En attente de réponse du tuteur.</p>{% endif %}
   <form method="post" action="{{ url_for('tutor_session_action',session_id=s.id) }}"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button class="button secondary" name="action" value="cancel">Annuler et récupérer les jetons</button></form>
   {% elif s.status=='in_progress' %}
-  <p>La clôture est possible après le temps réservé. Le règlement est bloqué tant que les obligations pédagogiques ne sont pas remplies.</p>
-  {% if (current_user.id==s.student_id and not s.student_end_at) or (current_user.id==s.tutor_id and not s.tutor_end_at) %}<form method="post" action="{{ url_for('tutor_session_action',session_id=s.id) }}"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button class="button primary" name="action" value="end">Je termine la séance</button></form>{% else %}<span class="muted">Ta fin de séance est enregistrée.</span>{% endif %}
+  <p>Chaque participant doit cliquer sur « Terminer » quand il a fini. Le salon se ferme lorsque les deux ont terminé ; ensuite les deux confirment la séance, puis le propriétaire examine le rapport du bot et décide du paiement ou du remboursement.</p>
+  {% if (current_user.id==s.student_id and not s.student_end_at) or (current_user.id==s.tutor_id and not s.tutor_end_at) %}<form method="post" action="{{ url_for('tutor_session_action',session_id=s.id) }}"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button class="button primary" name="action" value="end">✓ Je termine et quitte le salon</button></form>{% else %}<span class="muted">Ta fin est enregistrée. Tu as quitté le salon ; en attente de l’autre participant.</span>{% endif %}
   {% elif s.status=='awaiting_confirmation' %}
-  <div class="notice"><strong>Réponse requise à la clôture</strong><span>Deux « Oui » paient le tuteur, deux « Non » remboursent l’élève, des réponses opposées ouvrent un litige à trancher par le propriétaire.</span></div>
+  <div class="notice"><strong>Confirme la réalisation de la séance</strong><span>Le bot a préparé son rapport. Aucun paiement n’est automatique : les jetons restent sous le contrôle du propriétaire, qui débloquera le paiement ou remboursera l’élève.</span></div>
   {% set response = s.student_confirm if current_user.id==s.student_id else s.tutor_confirm %}
   {% if current_user.id in [s.student_id,s.tutor_id] and response is none %}<form method="post" action="{{ url_for('tutor_session_action',session_id=s.id) }}" data-confirmation-required><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><label>Note facultative<textarea name="note" maxlength="500" placeholder="Précision sur la séance…"></textarea></label><button class="button primary" name="action" value="confirm_yes">Oui, séance réalisée</button><button class="button danger-button" name="action" value="confirm_no">Non, problème / non réalisée</button></form>{% elif current_user.id in [s.student_id,s.tutor_id] %}<span class="muted">Ta réponse est enregistrée : {{ 'Oui' if response==1 else 'Non' }}. En attente de l’autre participant.</span>{% else %}<p>En attente des deux confirmations.</p>{% endif %}
   {% elif s.status=='disputed' %}<div class="notice">Les réponses sont contradictoires. Les jetons restent bloqués jusqu’à la décision du propriétaire.</div>
   {% elif s.status in ['settled','refunded','cancelled'] %}<p>Résultat : {{ s.owner_decision or s.status }}{% if s.owner_note %}<br>{{ s.owner_note }}{% endif %}</p>{% endif %}
 
   <section class="session-pedagogy panel" aria-label="Cours, devoirs et évaluations de la séance">
-    <div class="section-heading"><div><span class="eyebrow">QUALITÉ PÉDAGOGIQUE</span><h3>Cours, évaluation et devoir</h3><p class="muted">Le paiement n’est autorisé que si le cours, le journal, une évaluation et un devoir complet sont présents. Le contenu d’évaluation reste caché à l’élève jusqu’à la fin du temps réservé.</p></div></div>
+    <div class="section-heading"><div><span class="eyebrow">QUALITÉ PÉDAGOGIQUE</span><h3>Mini-cours, 2 évaluations et 1 devoir</h3><p class="muted">Le tuteur prépare ces ressources dès l’acceptation, avant l’heure de début. Le bot contrôlera leur présence et la navigation dans la page de séance. Le paiement reste bloqué jusqu’au rapport, aux deux confirmations et à la décision du propriétaire.</p></div></div>
     {% set pg = pedagogy[s.id] if pedagogy and s.id in pedagogy else none %}
-    {% if current_user.id==s.tutor_id and s.status=='in_progress' and s.pedagogical_stage=='live' %}
+    {% if current_user.id==s.tutor_id and ((s.status=='requested' and s.accepted_at and s.pedagogical_stage=='preparation') or (s.status=='in_progress' and s.pedagogical_stage=='live')) %}
+      <div class="notice"><strong>{% if s.status=='requested' %}Préparation anticipée{% else %}Préparation pendant la séance{% endif %}</strong><span>Les ressources s’enregistrent automatiquement dans le dossier de la séance. Prépare deux évaluations distinctes et un devoir obligatoire.</span></div>
       <div class="session-pedagogy-form-grid">
         <details class="panel subpanel" open><summary><strong>1. Préparer le mini-cours</strong></summary>
           <form method="post" action="{{ url_for('tutor_session_lesson_save',session_id=s.id) }}" class="session-pedagogy-form"><input type="hidden" name="_csrf" value="{{ csrf_token() }}">
@@ -48,16 +54,16 @@
             <button class="button primary">Enregistrer le mini-cours</button>
           </form>
         </details>
-        {% for kind,label,min_q in [('evaluation','2. Évaluation de compréhension',tutor_session_evaluation_min_questions),('homework','3. Devoir de consolidation',tutor_session_homework_min_questions)] %}
-        {% set a = pg.assessments.get(kind) if pg else none %}
-        <details class="panel subpanel" {% if not a %}open{% endif %}><summary><strong>{{ label }}</strong> {% if a %}<span class="status-pill success">{{ a.questions|length }} questions enregistrées</span>{% else %}<span class="status-pill">À préparer</span>{% endif %}</summary>
-          <p class="muted">Minimum {{ min_q }} questions. Une par ligne au format : <code>Question | Réponse attendue | Explication de correction</code>. Ces éléments restent cachés à l’élève jusqu’à la fin du créneau.</p>
-          <form method="post" action="{{ url_for('tutor_session_assessment_save',session_id=s.id) }}" class="session-pedagogy-form"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><input type="hidden" name="kind" value="{{ kind }}">
-            <label>Titre<input name="title" required minlength="4" maxlength="180" value="{{ a.title if a else ('Évaluation — ' ~ s.subject if kind=='evaluation' else 'Devoir — ' ~ s.subject) }}"></label>
+        {% for kind,slot_no,label,min_q in [('evaluation',1,'2. Première évaluation',tutor_session_evaluation_min_questions),('evaluation',2,'3. Deuxième évaluation',tutor_session_evaluation_min_questions),('homework',1,'4. Devoir de consolidation',tutor_session_homework_min_questions)] %}
+        {% set a = pg.assessments.get(kind ~ '_' ~ slot_no) if pg else none %}
+        <details class="panel subpanel" {% if not a %}open{% endif %}><summary><strong>{{ label }}</strong> {% if a %}<span class="status-pill success">{{ a.questions|length }} questions</span>{% else %}<span class="status-pill">À préparer</span>{% endif %}</summary>
+          <p class="muted">Minimum {{ min_q }} questions. Une par ligne : <code>Question | Réponse attendue | Explication de correction</code>. Les réponses attendues restent cachées jusqu’à la fin.</p>
+          <form method="post" action="{{ url_for('tutor_session_assessment_save',session_id=s.id) }}" class="session-pedagogy-form"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><input type="hidden" name="kind" value="{{ kind }}"><input type="hidden" name="slot_no" value="{{ slot_no }}">
+            <label>Titre<input name="title" required minlength="4" maxlength="180" value="{{ a.title if a else (label ~ ' — ' ~ s.subject) }}"></label>
             <label>Consignes<textarea name="instructions" required minlength="10" maxlength="2000" rows="2" placeholder="Indique ce qui est attendu et comment présenter les réponses.">{{ a.instructions if a else '' }}</textarea></label>
-            <label>Questions complètes<textarea name="questions_text" required rows="8" placeholder="Définir une fonction… | Donner une définition rigoureuse… | Une définition précise doit…{% if kind=='homework' %}&#10;Résoudre l’équation… | x=… | Remplacer la solution dans l’équation…{% endif %}">{% if a %}{% for q in a.questions %}{{ q.prompt }} | {{ q.expected_answer }} | {{ q.explanation }}
+            <label>Questions complètes<textarea name="questions_text" required rows="8" placeholder="Question … | Réponse attendue … | Explication …&#10;Question suivante … | Réponse attendue … | Explication …">{% if a %}{% for q in a.questions %}{{ q.prompt }} | {{ q.expected_answer }} | {{ q.explanation }}
 {% endfor %}{% endif %}</textarea></label>
-            <button class="button primary">{{ 'Mettre à jour' if a else 'Enregistrer' }} {{ 'l’évaluation' if kind=='evaluation' else 'le devoir' }}</button>
+            <button class="button primary">{{ 'Mettre à jour' if a else 'Enregistrer' }} {{ label|lower }}</button>
           </form>
         </details>
         {% endfor %}
@@ -66,8 +72,8 @@
       <div class="notice"><strong>Créneau terminé : accès au salon fermé</strong><span>Le mini-cours, l’évaluation et le devoir devaient être enregistrés avant la fin. Tu peux suivre l’état de la transaction dans la page des sessions, mais tu ne peux plus modifier le salon.</span></div>
     {% elif current_user.id==s.student_id and s.pedagogical_stage in ['assessment','review'] and pg %}
       {% if pg.lesson %}<article class="session-lesson-content"><span class="status-pill success">Cours déverrouillé</span><h4>{{ pg.lesson.title }}</h4><p><strong>Objectifs :</strong> {{ pg.lesson.objectives }}</p><div class="session-lesson-body">{{ pg.lesson.content }}</div>{% if pg.lesson.examples %}<h5>Exemples corrigés</h5><div class="session-lesson-body">{{ pg.lesson.examples }}</div>{% endif %}</article>{% else %}<div class="notice danger"><strong>Mini-cours manquant</strong><span>Le système ne pourra pas autoriser le paiement du tuteur tant que cette exigence n’est pas satisfaite. Le dossier est signalé au propriétaire.</span></div>{% endif %}
-      {% for kind,label in [('evaluation','Évaluation'),('homework','Devoir') ] %}
-        {% set a = pg.assessments.get(kind) %}
+      {% for kind,slot_no,label in [('evaluation',1,'Première évaluation'),('evaluation',2,'Deuxième évaluation'),('homework',1,'Devoir') ] %}
+        {% set a = pg.assessments.get(kind ~ '_' ~ slot_no) %}
         {% if a and a.status=='published' %}
           <article class="session-assessment-card"><h4>{{ label }} — {{ a.title }}</h4><p>{{ a.instructions }}</p>
           {% if a.submission %}
@@ -79,13 +85,13 @@
         {% else %}<div class="notice danger"><strong>{{ label }} non fournie</strong><span>Cette obligation pédagogique manque. Le système bloque le paiement et le propriétaire doit examiner le dossier.</span></div>{% endif %}
       {% endfor %}
     {% elif current_user.role=='owner' and pg %}
-      <p class="muted">Dossier de contrôle propriétaire : cours {{ 'présent' if pg.lesson else 'manquant' }}, évaluation {{ 'présente' if pg.assessments.get('evaluation') else 'manquante' }}, devoir {{ 'présent' if pg.assessments.get('homework') else 'manquant' }}. Les conditions restantes sont détaillées dans la bande d’état ci-dessus.</p>
+      <p class="muted">Dossier de contrôle propriétaire : mini-cours {{ 'présent' if pg.lesson else 'manquant' }}, première évaluation {{ 'présente' if pg.assessments.get('evaluation_1') else 'manquante' }}, deuxième évaluation {{ 'présente' if pg.assessments.get('evaluation_2') else 'manquante' }}, devoir {{ 'présent' if pg.assessments.get('homework_1') else 'manquant' }}. Les conditions restantes sont détaillées dans la bande d’état ci-dessus.</p>
     {% elif current_user.id==s.student_id and s.pedagogical_stage=='live' %}
       <p class="muted">Le tuteur prépare ici le cours, l’évaluation et le devoir. Ils seront visibles après la fin du créneau réservé.</p>
     {% else %}<p class="muted">Les ressources pédagogiques ne sont pas encore disponibles.</p>{% endif %}
   </section>
 
-  {% if current_user.role=='owner' or (current_user.id in [s.student_id,s.tutor_id] and s.status=='requested') or (current_user.id==s.student_id and s.pedagogical_stage in ['live','assessment','review']) or (current_user.id==s.tutor_id and s.pedagogical_stage=='live') %}
+  {% if current_user.role=='owner' or (current_user.id in [s.student_id,s.tutor_id] and s.status=='requested') or (current_user.id==s.student_id and ((s.pedagogical_stage in ['assessment','review']) or (s.pedagogical_stage=='live' and not s.student_end_at))) or (current_user.id==s.tutor_id and s.pedagogical_stage=='live' and not s.tutor_end_at) %}
   <section class="session-room panel" aria-label="Salon privé de la séance" data-session-room data-messages-url="{{ url_for('tutor_session_messages_api',session_id=s.id) }}">
     <div class="section-heading"><div><span class="eyebrow">ÉCHANGE PRIVÉ</span><h3>Salon de séance</h3><p class="muted">Posez vos questions et joignez des photos d’exercices ou de courtes vidéos d’explication. Les pièces jointes sont visibles immédiatement par les participants et peuvent ensuite être vérifiées par le propriétaire.</p></div><span class="count-badge">{{ session_messages[s.id]|length if session_messages and s.id in session_messages else 0 }} message(s)</span></div>
     <div class="session-message-list" aria-live="polite" role="log">
@@ -105,20 +111,23 @@
     </div>
     {% if current_user.id in [s.student_id,s.tutor_id] and s.status=='requested' %}
     <form method="post" action="{{ url_for('tutor_session_message_send',session_id=s.id) }}" enctype="multipart/form-data" class="session-room-composer"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><label>Message<textarea name="message" rows="2" maxlength="2000" placeholder="Question, méthode, point à revoir…"></textarea></label><label class="chat-media-picker">Joindre une photo ou vidéo<input type="file" name="attachment" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/ogg,.ogv"></label><small class="fineprint">Photos jusqu’à 12 Mo · vidéos jusqu’à 50 Mo.</small><button class="button primary" type="submit">Envoyer au salon</button></form>
-    {% elif current_user.id==s.tutor_id and s.status=='in_progress' and s.pedagogical_stage=='live' %}
+    {% elif current_user.id==s.tutor_id and s.status=='in_progress' and s.pedagogical_stage=='live' and not s.tutor_end_at %}
     <form method="post" action="{{ url_for('tutor_session_message_send',session_id=s.id) }}" enctype="multipart/form-data" class="session-room-composer"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><label>Message<textarea name="message" rows="2" maxlength="2000" placeholder="Question, méthode, point à revoir…"></textarea></label><label class="chat-media-picker">Joindre une photo ou vidéo<input type="file" name="attachment" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/ogg,.ogv"></label><small class="fineprint">Photos jusqu’à 12 Mo · vidéos jusqu’à 50 Mo.</small><button class="button primary" type="submit">Envoyer au salon</button></form>
-    {% elif current_user.id==s.student_id and s.status=='in_progress' and s.pedagogical_stage=='live' %}
+    {% elif current_user.id==s.student_id and s.status=='in_progress' and s.pedagogical_stage=='live' and not s.student_end_at %}
     <form method="post" action="{{ url_for('tutor_session_message_send',session_id=s.id) }}" enctype="multipart/form-data" class="session-room-composer"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><label>Message<textarea name="message" rows="2" maxlength="2000" placeholder="Question, méthode, point à revoir…"></textarea></label><label class="chat-media-picker">Joindre une photo ou vidéo<input type="file" name="attachment" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/ogg,.ogv"></label><small class="fineprint">Photos jusqu’à 12 Mo · vidéos jusqu’à 50 Mo.</small><button class="button primary" type="submit">Envoyer au salon</button></form>
     {% elif current_user.id==s.student_id and s.pedagogical_stage in ['assessment','review'] and s.status in ['in_progress','awaiting_confirmation','disputed','settled','refunded'] %}<p class="muted">Le tuteur a été retiré du salon à la fin du créneau. Le fil est en lecture seule ; tu peux consulter le mini-cours, soumettre les travaux et revoir les ressources pendant 72 h.</p>
     {% else %}<p class="muted">Salon en lecture seule : le créneau est terminé ou le compte n’a plus accès au salon.</p>{% endif %}
-    {% if current_user.id in [s.student_id,s.tutor_id] and s.status=='in_progress' and s.pedagogical_stage=='live' %}
-    <div class="voice-call-panel" data-voice-panel data-session-id="{{ s.id }}" data-offerer="{{ 'true' if current_user.id==s.student_id else 'false' }}" data-signals-url="{{ url_for('tutor_session_voice_signals',session_id=s.id) }}" data-csrf="{{ csrf_token() }}"><strong>Appel vocal privé</strong><span data-voice-state role="status">Appel désactivé.</span><div class="actions"><button class="button secondary" type="button" data-voice-start>{{ 'Lancer l’appel vocal' if current_user.id==s.student_id else 'Rejoindre l’appel vocal' }}</button><button class="button danger-button" type="button" data-voice-stop disabled>Raccrocher</button></div><audio data-remote-audio autoplay></audio><audio data-local-audio autoplay muted></audio><small class="fineprint">L’accès au microphone est demandé au démarrage. L’appel utilise WebRTC et peut nécessiter un serveur TURN selon les réseaux.</small></div>
+    {% if current_user.id in [s.student_id,s.tutor_id] and s.status=='in_progress' and s.pedagogical_stage=='live' and not (s.student_end_at if current_user.id==s.student_id else s.tutor_end_at) %}
+    {% set live_call_candidates = [{'id': (s.tutor_id if current_user.id==s.student_id else s.student_id), 'display_name': (s.tutor_name if current_user.id==s.student_id else s.student_name), 'role': ('teacher' if current_user.id==s.student_id else 'learner')}] %}
+    {% set live_call_context_type = 'tutor_session' %}{% set live_call_context_id = s.id %}
+    {% include '_live_call_panel.html' %}
     {% endif %}
   </section>
   {% elif current_user.id==s.tutor_id and s.pedagogical_stage!='live' and s.lesson_ends_at %}<div class="notice"><strong>Accès au salon terminé</strong><span>Le créneau payé est terminé. Tu n’as plus accès au salon ni à ses échanges ; les journaux sont conservés pour les contrôles du propriétaire.</span></div>
   {% elif current_user.id==s.student_id and s.pedagogical_stage=='expired' %}<div class="notice"><strong>Période des ressources expirée</strong><span>L’accès aux ressources de cette séance s’est terminé. Le journal de preuve reste conservé pour les contrôles de transaction et les réclamations.</span></div>
   {% endif %}
 
+  {% if current_user.id in [s.student_id,s.tutor_id] and s.status=='in_progress' and s.pedagogical_stage=='live' and not (s.student_end_at if current_user.id==s.student_id else s.tutor_end_at) %}<div data-session-presence data-presence-url="{{ url_for('tutor_session_presence_api',session_id=s.id) }}" hidden></div>{% endif %}
   <details class="session-journal" open><summary><strong>Journal pédagogique ({{ journals[s.id]|length if journals and s.id in journals else 0 }} entrée(s))</strong></summary>
     <div class="actions session-export-actions"><a class="button secondary small" href="{{ url_for('tutor_session_journal_export',session_id=s.id) }}">Exporter le journal et les échanges (.CSV)</a></div>
     {% for j in journals[s.id] if journals and s.id in journals %}<article class="session-journal-entry"><header><strong>{{ {'system':'Journal système','progress':'Progression','exercise':'Exercice','homework':'Devoir','feedback':'Retour','incident':'Incident'}.get(j.entry_type,j.entry_type) }} · {{ j.author_name or 'Système' }}</strong><time>{{ j.created_at }}</time></header><h4>{{ j.topic }}</h4><p>{{ j.activities }}</p>{% if j.acquired_skills %}<p><strong>Acquis :</strong> {{ j.acquired_skills }}</p>{% endif %}{% if j.homework %}<p><strong>Travail à faire :</strong> {{ j.homework }}</p>{% endif %}{% if j.next_steps %}<p><strong>Étapes suivantes :</strong> {{ j.next_steps }}</p>{% endif %}</article>{% else %}<p class="muted">Aucune entrée dans le journal.</p>{% endfor %}
@@ -135,31 +144,6 @@
     function update(){const now=Date.now()/1000;if(endLabel && end){const left=end-now;endLabel.textContent=fmt(left);if(left<=0&&!reloaded){reloaded=true;window.location.reload();}}if(retention&&exp){const left=exp-now;retention.textContent=fmt(left);if(left<=0&&!reloaded){reloaded=true;window.location.reload();}}}
     update();setInterval(update,1000);
   });
-  document.querySelectorAll('[data-voice-panel]').forEach(panel=>{
-    const url=panel.dataset.signalsUrl, csrf=panel.dataset.csrf, start=panel.querySelector('[data-voice-start]'), stop=panel.querySelector('[data-voice-stop]'), state=panel.querySelector('[data-voice-state]'), remoteAudio=panel.querySelector('[data-remote-audio]'), localAudio=panel.querySelector('[data-local-audio]');
-    let pc=null, stream=null, afterId=0, pollTimer=null, polling=false, queuedCandidates=[];
-    const say=t=>{state.textContent=t;};
-    async function send(type,payload={}){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-CSRFToken':csrf},body:JSON.stringify({type,payload,_csrf:csrf})});const data=await r.json().catch(()=>({}));if(!r.ok){if(r.status===410){await cleanup(false);say('Le créneau vocal est terminé.');}throw new Error(data.error||'Erreur d’appel vocal');}return data;}
-    async function ensurePeer(){if(pc)return pc;pc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});if(stream)stream.getTracks().forEach(t=>pc.addTrack(t,stream));pc.ontrack=e=>{remoteAudio.srcObject=e.streams&&e.streams[0]?e.streams[0]:new MediaStream([e.track]);remoteAudio.play().catch(()=>{});};pc.onicecandidate=e=>{if(e.candidate)send('candidate',e.candidate.toJSON()).catch(err=>say(err.message));};pc.onconnectionstatechange=()=>{if(pc && ['connected','connecting'].includes(pc.connectionState))say(pc.connectionState==='connected'?'Appel vocal connecté.':'Connexion en cours…');if(pc && ['failed','disconnected'].includes(pc.connectionState))say('Connexion instable. Vérifie les autorisations réseau ou un serveur TURN.');};return pc;}
-    async function getMicrophone(){if(!stream){stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true},video:false});localAudio.srcObject=stream;}return stream;}
-    async function flushCandidates(){const candidates=queuedCandidates.splice(0);for(const c of candidates){try{await pc.addIceCandidate(new RTCIceCandidate(c));}catch(e){/* a late/duplicate ICE candidate may be rejected */}}}
-    async function handleSignal(sig){if(sig.type==='hangup'){await cleanup(false);say('L’autre participant a raccroché.');return;}
-      if(sig.type==='offer'){
-        if(pc && pc.signalingState!=='stable')await cleanup(false);
-        await getMicrophone();await ensurePeer();await pc.setRemoteDescription(new RTCSessionDescription(sig.payload));await flushCandidates();const answer=await pc.createAnswer();await pc.setLocalDescription(answer);await send('answer',pc.localDescription.toJSON());say('Réponse envoyée ; connexion vocale en cours…');
-      } else if(sig.type==='answer' && pc && pc.signalingState==='have-local-offer'){await pc.setRemoteDescription(new RTCSessionDescription(sig.payload));await flushCandidates();say('Réponse reçue ; connexion vocale en cours…');}
-      else if(sig.type==='candidate'){if(pc && pc.remoteDescription){try{await pc.addIceCandidate(new RTCIceCandidate(sig.payload));}catch(e){}}else queuedCandidates.push(sig.payload);}
-    }
-    async function poll(){if(polling)return;polling=true;try{const r=await fetch(url+'?after_id='+afterId,{cache:'no-store'});if(r.status===410){await cleanup(false);say('Créneau terminé : appel fermé.');return;}const data=await r.json();for(const signal of (data.signals||[])){afterId=Math.max(afterId,signal.id);await handleSignal(signal);}afterId=Math.max(afterId,Number(data.next_id||0));}catch(e){/* Retry on next poll */}finally{polling=false;}}
-    async function cleanup(notify){if(notify){try{await send('hangup',{});}catch(e){}}if(pollTimer){clearInterval(pollTimer);pollTimer=null;}if(pc){pc.onicecandidate=null;pc.close();pc=null;}if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;}queuedCandidates=[];remoteAudio.srcObject=null;localAudio.srcObject=null;start.disabled=false;stop.disabled=true;}
-    start.addEventListener('click',async()=>{try{if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error('Le navigateur ne permet pas l’accès au microphone. Utilise HTTPS et un navigateur récent.');start.disabled=true;await getMicrophone();await ensurePeer();stop.disabled=false;pollTimer=setInterval(poll,1200);if(panel.dataset.offerer==='true'){const offer=await pc.createOffer();await pc.setLocalDescription(offer);await send('offer',pc.localDescription.toJSON());say('Appel proposé. Attends que le tuteur le rejoigne…');}else{say('Micro prêt. En attente de l’appel lancé par l’élève…');}await poll();}catch(e){await cleanup(false);say(e.message||'Impossible de démarrer l’appel.');}}
-    );
-    stop.addEventListener('click',async()=>{await cleanup(true);say('Appel terminé.');});
-    // The student initiates; the tutor explicitly joins and listens for the offer.
-    panel.dataset.voiceInitialized='true';
-    const previousStart=start.textContent;start.textContent=panel.dataset.offerer==='true'?'Lancer l’appel vocal':'Rejoindre l’appel vocal';
-  });
-
   document.querySelectorAll('[data-session-room]').forEach(room=>{
     const url=room.dataset.messagesUrl, list=room.querySelector('.session-message-list');
     if(!url||!list)return; let lastId=0; list.querySelectorAll('[data-message-id]').forEach(el=>{lastId=Math.max(lastId,Number(el.dataset.messageId||0));}); let fetching=false;
@@ -171,6 +155,16 @@
     async function pollMessages(){if(fetching)return;fetching=true;try{const r=await fetch(url+'?after_id='+lastId,{cache:'no-store'});if(r.status===410){return;}if(!r.ok)return;const data=await r.json();(data.messages||[]).forEach(appendMessage);}catch(e){/* Retry quietly to avoid disrupting lesson */}finally{fetching=false;}}
     setInterval(pollMessages,3500);
   });
+  document.querySelectorAll('[data-session-presence]').forEach(el=>{
+    const url=el.dataset.presenceUrl;
+    const csrf=document.querySelector('meta[name="csrf-token"]')?.content||'';
+    const tabToken={{ session.get('auth_tab_session','')|tojson }};
+    async function ping(){
+      try{await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-CSRFToken':csrf,'X-Tab-Session':tabToken},body:JSON.stringify({_csrf:csrf,tab_session:tabToken,page:location.pathname,visible:document.visibilityState==='visible'&&document.hasFocus()&&location.pathname.startsWith('/tutor-sessions')}) ,cache:'no-store'});}catch(e){}
+    }
+    ping(); setInterval(ping,15000); document.addEventListener('visibilitychange',ping); window.addEventListener('focus',ping); window.addEventListener('blur',ping);
+  });
 })();
 </script>
+{% include '_live_call_script.html' %}
 {% endblock %}

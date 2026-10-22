@@ -1,6 +1,19 @@
-# Campus Numérique — version 1.5.1
+# Campus Numérique — version 1.5.2
 
 Campus Numérique est une plateforme académique Flask destinée aux élèves, aux tuteurs et au propriétaire du campus. Cette livraison prépare les fonctionnalités commerciales tout en laissant le **mode commercial désactivé par défaut**.
+
+
+## Rétention des chats et de leurs médias
+
+La page propriétaire **Paramètres de Bot Campus** permet de configurer la durée de conservation :
+
+- **Médias des chats : 15 minutes par défaut**, réglables de 1 minute à 30 jours. Le nettoyage concerne uniquement les pièces jointes des chats (général, privé, groupes, espaces de travail et messages de séance), quelle que soit leur décision de certification.
+- **Messages textuels : 30 jours par défaut**, réglables de 1 à 3650 jours. Cette option est indépendante de la durée de rétention des médias.
+- Un bouton propriétaire permet de lancer manuellement le nettoyage selon les paramètres enregistrés.
+
+Les comptes, les données système, les données d’apprentissage, les vidéos et ressources des cours, les paiements, les résultats, les journaux d’activité, les documents de groupe et les fichiers pédagogiques ne sont pas ciblés par le nettoyage des chats. Lorsque les messages anciens sont supprimés, leurs pièces jointes associées sont également nettoyées pour éviter les fichiers orphelins.
+
+Le contrôleur s’exécute périodiquement environ chaque minute lorsque le processus Render fonctionne. Si l’instance gratuite passe en veille, aucun code ne peut s’exécuter pendant cette période ; le nettoyage reprend après le réveil. Le délai est donc approximatif, pas garanti à la seconde près.
 
 ## Fonctions principales
 
@@ -47,3 +60,13 @@ Lors d’une séance, les jetons de l’élève sont réservés en caisse. Aprè
 ## Version et tests
 
 Voir `CHANGELOG.md`, `COMMERCIAL_SYSTEME.md` et `CONFIGURATION_AVANT_REDEPLOIEMENT.md`. Les contrôles statiques Python, Jinja, références de routes, scripts du service worker et schéma SQL sont documentés dans le rapport. Les tests d’intégration Flask n’ont pas été exécutés dans l’environnement de préparation où Flask et l’accès réseau aux dépendances ne sont pas disponibles.
+
+
+## Marché du tutorat et séances synchrones (1.5.2 — version de travail)
+
+- L’élève peut contacter directement un tuteur depuis l’annuaire et publier une demande de suivi.
+- Les tuteurs commerciaux vérifiés peuvent répondre avec une candidature tarifée ; l’élève compare et choisit la proposition qui lui convient.
+- Le tarif, la durée, le mode (audio, vidéo, salon privé ou combinaison) et les disponibilités font partie de la proposition.
+- Le montant est placé en séquestre lors de la sélection, la séance est créée, puis le tuteur doit accepter. Un refus par le tuteur ou une annulation admissible restitue les jetons et rouvre la demande.
+- Les salons privés sont disponibles uniquement dans une séance payante qui les inclut. Les appels audio/vidéo WebRTC existants ne sont pas enregistrés ; la plateforme conserve les données opérationnelles de session et la durée de participation.
+- Le marché est accessible lorsque le propriétaire active le mode commercial depuis la gestion commerciale. Les candidatures sont réservées aux tuteurs dont le profil et les documents commerciaux ont été approuvés.

@@ -1,5 +1,5 @@
 from __future__ import annotations
-import csv, io, os, secrets, sqlite3, json, mimetypes, re, hashlib, time, html, shutil, base64, math, random
+import csv, io, os, secrets, sqlite3, json, mimetypes, re, hashlib, time, html, shutil, base64, math, random, threading
 import xml.etree.ElementTree as ET, zipfile
 from urllib.request import Request, urlopen
 from datetime import datetime, timedelta, timezone
@@ -34,6 +34,8 @@ app.config.update(SECRET_KEY=APP_SECRET, MAX_CONTENT_LENGTH=300*1024*1024,
 SESSION_TTL_SECONDS = 30 * 60
 # Send push requests away from the page request path so broadcast notifications do not block the UI.
 _PUSH_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix='vagabond-push')
+_CHAT_RETENTION_LAST_CHECK = 0.0
+_CHAT_RETENTION_CHECK_LOCK = threading.Lock()
 
 ROLES = {'owner':'Propriétaire', 'admin':'Administrateur', 'teacher':'Tuteur', 'learner':'Étudiant'}
 # Never ship a public owner-registration PIN. Configure VAGABOND_OWNER_REGISTRATION_PIN in the environment.
@@ -351,6 +353,7 @@ def init_db():
       id INTEGER PRIMARY KEY, tutor_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       subject TEXT NOT NULL, title TEXT NOT NULL, description TEXT DEFAULT '', duration_hours INTEGER NOT NULL DEFAULT 3 CHECK(duration_hours BETWEEN 1 AND 12),
       price_tokens INTEGER NOT NULL CHECK(price_tokens BETWEEN 1 AND 100000), active INTEGER NOT NULL DEFAULT 1,
+      session_mode TEXT NOT NULL DEFAULT 'video', availability_text TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_tutor_offers ON tutor_service_offers(active,subject,tutor_id);
     CREATE TABLE IF NOT EXISTS tutor_sessions(
@@ -360,6 +363,7 @@ def init_db():
       status TEXT NOT NULL DEFAULT 'requested' CHECK(status IN ('requested','in_progress','awaiting_confirmation','settled','refunded','disputed','cancelled')),
       student_end_at TEXT DEFAULT '', tutor_end_at TEXT DEFAULT '', student_confirm INTEGER CHECK(student_confirm IN (0,1)), tutor_confirm INTEGER CHECK(tutor_confirm IN (0,1)),
       escrow_tokens INTEGER NOT NULL CHECK(escrow_tokens>=0), owner_decision TEXT DEFAULT '', owner_note TEXT DEFAULT '',
+      session_mode TEXT NOT NULL DEFAULT 'video', student_request_id INTEGER, application_id INTEGER,
       created_at TEXT NOT NULL, accepted_at TEXT DEFAULT '', confirmation_requested_at TEXT DEFAULT '', closed_at TEXT DEFAULT '',
       CHECK(student_id<>tutor_id));
     CREATE INDEX IF NOT EXISTS idx_tutor_sessions_student ON tutor_sessions(student_id,status,created_at DESC);
@@ -398,6 +402,29 @@ def init_db():
       owner_response TEXT DEFAULT '', reviewed_by INTEGER REFERENCES users(id), reviewed_at TEXT DEFAULT '', created_at TEXT NOT NULL,
       CHECK(complainant_id<>target_user_id));
     CREATE INDEX IF NOT EXISTS idx_complaints_status ON complaints(status,created_at);
+    """)
+    # Student-published tutoring requests and tutor applications use the existing paid-session workflow.
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS student_tutor_requests(
+      id INTEGER PRIMARY KEY, student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      title TEXT NOT NULL, subject TEXT NOT NULL, level TEXT NOT NULL DEFAULT '', description TEXT NOT NULL,
+      desired_mode TEXT NOT NULL DEFAULT 'any', duration_hours INTEGER NOT NULL DEFAULT 1 CHECK(duration_hours BETWEEN 1 AND 12),
+      max_budget_tokens INTEGER NOT NULL CHECK(max_budget_tokens BETWEEN 1 AND 100000), preferred_time TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','selected','closed','cancelled')),
+      selected_application_id INTEGER, selected_session_id INTEGER REFERENCES tutor_sessions(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_student_tutor_requests_status ON student_tutor_requests(status,subject,created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_student_tutor_requests_student ON student_tutor_requests(student_id,status,created_at DESC);
+    CREATE TABLE IF NOT EXISTS tutor_request_applications(
+      id INTEGER PRIMARY KEY, request_id INTEGER NOT NULL REFERENCES student_tutor_requests(id) ON DELETE CASCADE,
+      tutor_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, message TEXT NOT NULL,
+      proposed_price_tokens INTEGER NOT NULL CHECK(proposed_price_tokens BETWEEN 1 AND 100000),
+      duration_hours INTEGER NOT NULL CHECK(duration_hours BETWEEN 1 AND 12),
+      session_mode TEXT NOT NULL DEFAULT 'video', availability_text TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','selected','rejected','withdrawn')),
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(request_id,tutor_id));
+    CREATE INDEX IF NOT EXISTS idx_tutor_request_applications_request ON tutor_request_applications(request_id,status,created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_tutor_request_applications_tutor ON tutor_request_applications(tutor_id,status,created_at DESC);
     """)
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS shared_media_assets(
@@ -451,16 +478,109 @@ def init_db():
       sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, signal_type TEXT NOT NULL,
       payload_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_session_voice_signals ON tutor_session_voice_signals(session_id,id);
+    CREATE TABLE IF NOT EXISTS live_calls(
+      id INTEGER PRIMARY KEY, context_type TEXT NOT NULL CHECK(context_type IN ('community','direct','workspace','tutor_session')),
+      context_id INTEGER NOT NULL DEFAULT 0, context_key TEXT NOT NULL, initiator_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      media_mode TEXT NOT NULL CHECK(media_mode IN ('audio','video')),
+      status TEXT NOT NULL DEFAULT 'ringing' CHECK(status IN ('ringing','active','ended')),
+      created_at TEXT NOT NULL, started_at TEXT NOT NULL DEFAULT '', ended_at TEXT NOT NULL DEFAULT '', duration_seconds INTEGER NOT NULL DEFAULT 0 CHECK(duration_seconds>=0));
+    CREATE INDEX IF NOT EXISTS idx_live_calls_context ON live_calls(context_type,context_id,status,id DESC);
+    CREATE INDEX IF NOT EXISTS idx_live_calls_key ON live_calls(context_key,status,id DESC);
+    CREATE TABLE IF NOT EXISTS live_call_participants(
+      call_id INTEGER NOT NULL REFERENCES live_calls(id) ON DELETE CASCADE, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'invited' CHECK(status IN ('invited','postponed','joined','left')),
+      invited_at TEXT NOT NULL, responded_at TEXT NOT NULL DEFAULT '', joined_at TEXT NOT NULL DEFAULT '', last_seen_at TEXT NOT NULL DEFAULT '',
+      left_at TEXT NOT NULL DEFAULT '', duration_seconds INTEGER NOT NULL DEFAULT 0 CHECK(duration_seconds>=0),
+      PRIMARY KEY(call_id,user_id));
+    CREATE INDEX IF NOT EXISTS idx_live_call_participants_user ON live_call_participants(user_id,status,call_id DESC);
+    CREATE TABLE IF NOT EXISTS live_call_signals(
+      id INTEGER PRIMARY KEY, call_id INTEGER NOT NULL REFERENCES live_calls(id) ON DELETE CASCADE,
+      sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      signal_type TEXT NOT NULL CHECK(signal_type IN ('offer','answer','candidate')), payload_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_live_call_signals_target ON live_call_signals(call_id,recipient_id,id);
     """)
+    # Session governance, attendance telemetry and monthly tutoring agreements.
+    # Media (audio/video) is never stored here; only small operational records are retained.
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS tutor_session_assessment_items(
+      id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES tutor_sessions(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK(kind IN ('evaluation','homework')), slot_no INTEGER NOT NULL DEFAULT 1 CHECK(slot_no BETWEEN 1 AND 2),
+      title TEXT NOT NULL, instructions TEXT NOT NULL DEFAULT '', questions_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'published' CHECK(status IN ('draft','published')),
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(session_id,kind,slot_no));
+    CREATE INDEX IF NOT EXISTS idx_session_assessment_items ON tutor_session_assessment_items(session_id,kind,slot_no);
+    CREATE TABLE IF NOT EXISTS tutor_session_assessment_item_submissions(
+      id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL REFERENCES tutor_session_assessment_items(id) ON DELETE CASCADE,
+      student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, answers_json TEXT NOT NULL DEFAULT '{}',
+      submitted_at TEXT NOT NULL, UNIQUE(item_id,student_id));
+    CREATE TABLE IF NOT EXISTS tutor_session_presence(
+      session_id INTEGER NOT NULL REFERENCES tutor_sessions(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, last_page TEXT NOT NULL DEFAULT '',
+      last_visible INTEGER NOT NULL DEFAULT 0, heartbeat_count INTEGER NOT NULL DEFAULT 0,
+      visible_seconds INTEGER NOT NULL DEFAULT 0, hidden_seconds INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(session_id,user_id));
+    CREATE INDEX IF NOT EXISTS idx_tutor_session_presence_user ON tutor_session_presence(user_id,last_seen_at DESC);
+    CREATE TABLE IF NOT EXISTS tutor_session_reports(
+      id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL UNIQUE REFERENCES tutor_sessions(id) ON DELETE CASCADE,
+      summary TEXT NOT NULL, details_json TEXT NOT NULL DEFAULT '{}', pedagogical_compliant INTEGER NOT NULL DEFAULT 0,
+      student_confirm INTEGER, tutor_confirm INTEGER, owner_status TEXT NOT NULL DEFAULT 'pending' CHECK(owner_status IN ('pending','paid','refunded')),
+      generated_at TEXT NOT NULL, reviewed_by INTEGER REFERENCES users(id), reviewed_at TEXT DEFAULT '', owner_note TEXT DEFAULT '');
+    CREATE INDEX IF NOT EXISTS idx_tutor_session_reports_status ON tutor_session_reports(owner_status,generated_at DESC);
+    CREATE TABLE IF NOT EXISTS tutor_subscription_requests(
+      id INTEGER PRIMARY KEY, student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      title TEXT NOT NULL, subject TEXT NOT NULL, level TEXT NOT NULL DEFAULT '', goals TEXT NOT NULL,
+      sessions_per_week INTEGER NOT NULL CHECK(sessions_per_week BETWEEN 1 AND 14), hours_per_session INTEGER NOT NULL CHECK(hours_per_session BETWEEN 1 AND 8),
+      desired_mode TEXT NOT NULL DEFAULT 'video', preferred_days TEXT NOT NULL DEFAULT '', preferred_time TEXT NOT NULL DEFAULT '',
+      timezone TEXT NOT NULL DEFAULT 'Africa/Ouagadougou', start_date TEXT NOT NULL, duration_months INTEGER NOT NULL DEFAULT 1 CHECK(duration_months BETWEEN 1 AND 12),
+      max_monthly_budget_tokens INTEGER NOT NULL CHECK(max_monthly_budget_tokens BETWEEN 1 AND 1000000), additional_requirements TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','negotiating','accepted','cancelled','completed')),
+      selected_application_id INTEGER, subscription_id INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_tutor_subscription_requests_status ON tutor_subscription_requests(status,subject,created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_tutor_subscription_requests_student ON tutor_subscription_requests(student_id,status,created_at DESC);
+    CREATE TABLE IF NOT EXISTS tutor_subscription_applications(
+      id INTEGER PRIMARY KEY, request_id INTEGER NOT NULL REFERENCES tutor_subscription_requests(id) ON DELETE CASCADE,
+      tutor_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, message TEXT NOT NULL,
+      sessions_per_week INTEGER NOT NULL CHECK(sessions_per_week BETWEEN 1 AND 14), hours_per_session INTEGER NOT NULL CHECK(hours_per_session BETWEEN 1 AND 8),
+      session_mode TEXT NOT NULL DEFAULT 'video', preferred_days TEXT NOT NULL DEFAULT '', preferred_time TEXT NOT NULL DEFAULT '',
+      timezone TEXT NOT NULL DEFAULT 'Africa/Ouagadougou', start_date TEXT NOT NULL, duration_months INTEGER NOT NULL DEFAULT 1 CHECK(duration_months BETWEEN 1 AND 12),
+      monthly_price_tokens INTEGER NOT NULL CHECK(monthly_price_tokens BETWEEN 1 AND 1000000), status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','selected','rejected','withdrawn')),
+      last_proposer_role TEXT NOT NULL DEFAULT 'teacher' CHECK(last_proposer_role IN ('learner','teacher')),
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(request_id,tutor_id));
+    CREATE INDEX IF NOT EXISTS idx_tutor_subscription_applications_req ON tutor_subscription_applications(request_id,status,created_at DESC);
+    CREATE TABLE IF NOT EXISTS tutor_subscription_negotiation_history(
+      id INTEGER PRIMARY KEY, application_id INTEGER NOT NULL REFERENCES tutor_subscription_applications(id) ON DELETE CASCADE,
+      author_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, author_role TEXT NOT NULL CHECK(author_role IN ('learner','teacher')),
+      message TEXT NOT NULL, terms_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_tutor_subscription_history_app ON tutor_subscription_negotiation_history(application_id,id);
+    CREATE INDEX IF NOT EXISTS idx_tutor_subscription_applications_tutor ON tutor_subscription_applications(tutor_id,status,created_at DESC);
+    CREATE TABLE IF NOT EXISTS tutor_monthly_subscriptions(
+      id INTEGER PRIMARY KEY, request_id INTEGER NOT NULL UNIQUE REFERENCES tutor_subscription_requests(id) ON DELETE RESTRICT,
+      application_id INTEGER NOT NULL REFERENCES tutor_subscription_applications(id) ON DELETE RESTRICT,
+      student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT, tutor_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+      subject TEXT NOT NULL, level TEXT NOT NULL DEFAULT '', goals TEXT NOT NULL,
+      sessions_per_week INTEGER NOT NULL CHECK(sessions_per_week BETWEEN 1 AND 14), hours_per_session INTEGER NOT NULL CHECK(hours_per_session BETWEEN 1 AND 8),
+      session_mode TEXT NOT NULL, preferred_days TEXT NOT NULL DEFAULT '', preferred_time TEXT NOT NULL DEFAULT '',
+      timezone TEXT NOT NULL DEFAULT 'Africa/Ouagadougou', start_date TEXT NOT NULL, duration_months INTEGER NOT NULL DEFAULT 1,
+      monthly_price_tokens INTEGER NOT NULL CHECK(monthly_price_tokens>0), monthly_escrow_tokens INTEGER NOT NULL DEFAULT 0 CHECK(monthly_escrow_tokens>=0),
+      period_start TEXT NOT NULL, period_end TEXT NOT NULL, term_end_date TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','renewal_due','cancelled','completed')),
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, cancelled_at TEXT DEFAULT '');
+    CREATE INDEX IF NOT EXISTS idx_tutor_monthly_subscriptions_student ON tutor_monthly_subscriptions(student_id,status,period_end);
+    CREATE INDEX IF NOT EXISTS idx_tutor_monthly_subscriptions_tutor ON tutor_monthly_subscriptions(tutor_id,status,period_end);
+    """)
+
     # Enforce case-insensitive usernames on PostgreSQL too (registration normalizes to lowercase).
     conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_casefold ON users(LOWER(username))')
     conn.executemany('INSERT OR IGNORE INTO app_settings(key,value) VALUES(?,?)', [
       ('commercial_mode','0'),('token_price_fcfa','100'),('orange_money_number','54513398'),
       ('student_exchange_fee_percent','0'),('tutor_exchange_fee_percent','5'),
       ('commercial_commission_percent','0'),('permanent_course_publication_fee_tokens','10'),
-      ('default_course_grant_count','3'),('course_submission_cost','10'),('tutor_session_room_retention_hours','72'),('tutor_session_evaluation_min_questions','5'),('tutor_session_homework_min_questions','10'),
+      ('default_course_grant_count','3'),('course_submission_cost','10'),('tutor_session_room_retention_hours','72'),('tutor_session_evaluation_min_questions','5'),('tutor_session_homework_min_questions','10'),('tutor_session_presence_min_percent','30'),
       ('bot_owner_notifications','1'),('bot_prioritize_media','1'),('bot_flag_suspicious_messages','1'),
-      ('bot_notify_uploaders','1'),('bot_auto_certify_community_media','0')])
+      ('bot_notify_uploaders','1'),('bot_auto_certify_community_media','0'),
+      ('chat_media_cleanup_enabled','1'),('chat_media_retention_minutes','15'),
+      ('chat_text_cleanup_enabled','1'),('chat_message_retention_days','30'),
+      ('chat_cleanup_last_run','2000-01-01T00:00:00+00:00')])
     # Forward-compatible schema migration for existing installations.
     login_session_columns={row[1] for row in conn.execute('PRAGMA table_info(login_sessions)').fetchall()}
     if 'last_activity_at' not in login_session_columns:
@@ -473,6 +593,17 @@ def init_db():
     if 'event_key' not in notification_columns:
         conn.execute("ALTER TABLE notifications ADD COLUMN event_key TEXT NOT NULL DEFAULT ''")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_event_key ON notifications(user_id,event_key) WHERE event_key<>''")
+    # Commercial tutor offers/sessions gain delivery-mode and request-marketplace fields.
+    offer_columns={row[1] for row in conn.execute('PRAGMA table_info(tutor_service_offers)').fetchall()}
+    for col,definition in {'session_mode': "TEXT NOT NULL DEFAULT 'video'", 'availability_text': "TEXT NOT NULL DEFAULT ''"}.items():
+        if col not in offer_columns: conn.execute(f'ALTER TABLE tutor_service_offers ADD COLUMN {col} {definition}')
+    session_columns={row[1] for row in conn.execute('PRAGMA table_info(tutor_sessions)').fetchall()}
+    for col,definition in {'session_mode': "TEXT NOT NULL DEFAULT 'video'", 'student_request_id': "INTEGER", 'application_id': "INTEGER", 'scheduled_start_at': "TEXT NOT NULL DEFAULT ''", 'subscription_id': "INTEGER REFERENCES tutor_monthly_subscriptions(id) ON DELETE SET NULL"}.items():
+        if col not in session_columns: conn.execute(f'ALTER TABLE tutor_sessions ADD COLUMN {col} {definition}')
+    workspace_columns={row[1] for row in conn.execute('PRAGMA table_info(tutor_workspaces)').fetchall()}
+    if 'tutor_session_id' not in workspace_columns:
+        conn.execute('ALTER TABLE tutor_workspaces ADD COLUMN tutor_session_id INTEGER REFERENCES tutor_sessions(id) ON DELETE CASCADE')
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_active_workspace_paid_session ON tutor_workspaces(tutor_session_id) WHERE tutor_session_id IS NOT NULL AND status='active'")
     # Timed pedagogical workflow and 72-hour student resource retention.
     session_columns={row[1] for row in conn.execute('PRAGMA table_info(tutor_sessions)').fetchall()}
     for col,definition in {
@@ -485,16 +616,42 @@ def init_db():
     }.items():
         if col not in session_columns:
             conn.execute(f'ALTER TABLE tutor_sessions ADD COLUMN {col} {definition}')
+    application_columns={row[1] for row in conn.execute('PRAGMA table_info(tutor_subscription_applications)').fetchall()}
+    if 'last_proposer_role' not in application_columns:
+        conn.execute("ALTER TABLE tutor_subscription_applications ADD COLUMN last_proposer_role TEXT NOT NULL DEFAULT 'teacher'")
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_tutor_subscription_history_app ON tutor_subscription_negotiation_history(application_id,id)')
+    subscription_columns={row[1] for row in conn.execute('PRAGMA table_info(tutor_monthly_subscriptions)').fetchall()}
+    if 'term_end_date' not in subscription_columns:
+        conn.execute("ALTER TABLE tutor_monthly_subscriptions ADD COLUMN term_end_date TEXT NOT NULL DEFAULT ''")
+        conn.execute("UPDATE tutor_monthly_subscriptions SET term_end_date=period_end WHERE term_end_date=''")
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_tutor_sessions_subscription ON tutor_sessions(subscription_id,scheduled_start_at)')
+
+    # Additive migration from the original one-evaluation/one-homework model to
+    # numbered tasks (two evaluations plus one homework). Keep legacy rows and map
+    # their submissions into the new table without deleting the original audit trail.
+    legacy_items=conn.execute('SELECT * FROM tutor_session_assessments ORDER BY id').fetchall()
+    legacy_id_map={}
+    for item in legacy_items:
+        slot=1
+        conn.execute('INSERT OR IGNORE INTO tutor_session_assessment_items(session_id,kind,slot_no,title,instructions,questions_json,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',
+          (item['session_id'],item['kind'],slot,item['title'],item['instructions'],item['questions_json'],item['status'],item['created_at'],item['updated_at']))
+        mapped=conn.execute('SELECT id FROM tutor_session_assessment_items WHERE session_id=? AND kind=? AND slot_no=?',(item['session_id'],item['kind'],slot)).fetchone()
+        if mapped: legacy_id_map[int(item['id'])]=int(mapped['id'])
+    for old in conn.execute('SELECT * FROM tutor_session_assessment_submissions ORDER BY id').fetchall():
+        new_id=legacy_id_map.get(int(old['assessment_id']))
+        if new_id:
+            conn.execute('INSERT OR IGNORE INTO tutor_session_assessment_item_submissions(item_id,student_id,answers_json,submitted_at) VALUES(?,?,?,?)',(new_id,old['student_id'],old['answers_json'],old['submitted_at']))
+
     # Backfill already-accepted sessions. SQLite and PostgreSQL have different
     # datetime functions, while these columns intentionally remain ISO-like text.
-    conn.execute("UPDATE tutor_sessions SET lesson_started_at=accepted_at WHERE lesson_started_at='' AND accepted_at<>''")
+    conn.execute("UPDATE tutor_sessions SET lesson_started_at=accepted_at WHERE lesson_started_at='' AND accepted_at<>'' AND status='in_progress' AND COALESCE(scheduled_start_at,'')=''")
     if using_postgres():
-        conn.execute("UPDATE tutor_sessions SET lesson_ends_at=((accepted_at::timestamptz + make_interval(hours => duration_hours))::text) WHERE lesson_ends_at='' AND accepted_at<>''")
-        conn.execute("UPDATE tutor_sessions SET student_room_expires_at=((lesson_ends_at::timestamptz + interval '72 hours')::text) WHERE student_room_expires_at='' AND lesson_ends_at<>''")
+        conn.execute("UPDATE tutor_sessions SET lesson_ends_at=((accepted_at::timestamptz + make_interval(hours => duration_hours))::text) WHERE lesson_ends_at='' AND accepted_at<>'' AND status='in_progress' AND COALESCE(scheduled_start_at,'')=''")
+        conn.execute("UPDATE tutor_sessions SET student_room_expires_at=((lesson_ends_at::timestamptz + interval '72 hours')::text) WHERE student_room_expires_at='' AND lesson_ends_at<>'' AND status='in_progress' AND COALESCE(scheduled_start_at,'')=''")
     else:
-        conn.execute("UPDATE tutor_sessions SET lesson_ends_at=datetime(accepted_at, '+' || duration_hours || ' hours') WHERE lesson_ends_at='' AND accepted_at<>''")
-        conn.execute("UPDATE tutor_sessions SET student_room_expires_at=datetime(lesson_ends_at, '+72 hours') WHERE student_room_expires_at='' AND lesson_ends_at<>''")
-    conn.execute("UPDATE tutor_sessions SET pedagogical_stage='live' WHERE status='in_progress' AND pedagogical_stage='not_started' AND accepted_at<>''")
+        conn.execute("UPDATE tutor_sessions SET lesson_ends_at=datetime(accepted_at, '+' || duration_hours || ' hours') WHERE lesson_ends_at='' AND accepted_at<>'' AND status='in_progress' AND COALESCE(scheduled_start_at,'')=''")
+        conn.execute("UPDATE tutor_sessions SET student_room_expires_at=datetime(lesson_ends_at, '+72 hours') WHERE student_room_expires_at='' AND lesson_ends_at<>'' AND status='in_progress' AND COALESCE(scheduled_start_at,'')=''")
+    conn.execute("UPDATE tutor_sessions SET pedagogical_stage='live' WHERE status='in_progress' AND pedagogical_stage='not_started' AND accepted_at<>'' AND COALESCE(scheduled_start_at,'')=''")
     payment_columns={row[1] for row in conn.execute('PRAGMA table_info(token_payment_requests)').fetchall()}
     if 'external_payment_verified' not in payment_columns:
         conn.execute('ALTER TABLE token_payment_requests ADD COLUMN external_payment_verified INTEGER NOT NULL DEFAULT 0')
@@ -587,6 +744,10 @@ def init_db():
     conn.execute('CREATE INDEX IF NOT EXISTS idx_competition_questions ON competition_questions(competition_id,position)')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_competition_schedule ON competitions(status,scheduled_start_at,started_at)')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_duel_schedule ON duels(status,scheduled_start_at,started_at)')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_shared_media_retention ON shared_media_assets(context_type,created_at)')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_tutor_session_media_retention ON tutor_session_media(created_at)')
+    for table in ('community_messages','direct_messages','group_messages','tutor_workspace_messages','tutor_session_messages','duel_room_messages','competition_room_messages'):
+        conn.execute(f'CREATE INDEX IF NOT EXISTS idx_{table}_retention ON {table}(created_at)')
     conn.commit()
     if using_postgres():
         conn.execute('SELECT pg_advisory_unlock(7312503265)')
@@ -1011,6 +1172,76 @@ def require_private_site_access():
     return response
 
 
+def _cleanup_stale_live_call_records(c):
+    """Close calls whose participants vanished and purge transient WebRTC signalling payloads.
+
+    This stores no audio/video. Long-lived history is limited to participants, mode,
+    timestamps and durations; SDP/ICE signalling is removed after an ended call.
+    """
+    ended = 0
+    active_rows = c.execute("SELECT id FROM live_calls WHERE status IN ('ringing','active') ORDER BY id LIMIT 100").fetchall()
+    for row in active_rows:
+        updated = _live_call_refresh(c, int(row['id']), touched_user_id=None)
+        if updated and updated['status'] == 'ended':
+            ended += 1
+    purged = c.execute("DELETE FROM live_call_signals WHERE call_id IN (SELECT id FROM live_calls WHERE status='ended')").rowcount
+    return {'calls_ended': ended, 'signals_purged': max(0, int(purged or 0))}
+
+
+def _run_chat_retention_cleanup(*, force=False):
+    """Run one bounded cleanup pass, coordinated across all web workers by PostgreSQL/SQLite."""
+    global _CHAT_RETENTION_LAST_CHECK
+    check_now = time.monotonic()
+    if not force and check_now - _CHAT_RETENTION_LAST_CHECK < 30:
+        return None
+    with _CHAT_RETENTION_CHECK_LOCK:
+        check_now = time.monotonic()
+        if not force and check_now - _CHAT_RETENTION_LAST_CHECK < 30:
+            return None
+        _CHAT_RETENTION_LAST_CHECK = check_now
+    c = None
+    try:
+        c = get_db()
+        stamp = now()
+        # A shorter-than-cadence lease lets another worker retry promptly if one exits.
+        stale = (datetime.now(timezone.utc) - timedelta(seconds=45)).isoformat(timespec='seconds')
+        # Claim the shared cleanup lease atomically so several Gunicorn workers do not
+        # run cleanup together. The key is seeded by init_db().
+        claimed = c.execute("UPDATE app_settings SET value=? WHERE key='chat_cleanup_last_run' AND (value='' OR value<?)", (stamp, stale))
+        if claimed.rowcount != 1:
+            c.rollback()
+            return None
+        result = cleanup_chat_retention(c)
+        call_cleanup = _cleanup_stale_live_call_records(c)
+        result.update(call_cleanup)
+        if result['messages_deleted'] or result['media_deleted']:
+            record_bot_action(c, 'chat_retention_cleanup', 'chat_content', None,
+                f"Messages supprimés={result['messages_deleted']}; médias de chat supprimés={result['media_deleted']}. Comptes, données système et médias des cours préservés.")
+        if result.get('calls_ended') or result.get('signals_purged'):
+            record_bot_action(c, 'live_call_cleanup', 'live_calls', None,
+                f"Appels abandonnés clôturés={result.get('calls_ended', 0)}; signaux WebRTC temporaires supprimés={result.get('signals_purged', 0)}. Aucun contenu audio/vidéo enregistré.")
+        c.commit()
+        _unlink_retained_chat_files(result['files_to_remove'], c)
+        return result
+    except Exception as exc:
+        if c is not None:
+            try:
+                c.rollback()
+            except Exception:
+                pass
+        app.logger.warning('Nettoyage automatique des chats impossible (%s)', type(exc).__name__)
+        return None
+
+
+@app.before_request
+def scheduled_chat_retention_cleanup():
+    """Request-triggered fallback in case a background worker has not run yet."""
+    if request.endpoint in {'static', 'service_worker', 'health'} or request.path.startswith('/static/'):
+        return None
+    _run_chat_retention_cleanup(force=False)
+    return None
+
+
 @app.before_request
 def load_user_and_check_csrf():
     g.user = None
@@ -1089,6 +1320,7 @@ def load_user_and_check_csrf():
                 # Polling must not keep an unattended account alive indefinitely. Only normal
                 # navigations/actions update activity; a dedicated endpoint handles user activity.
                 exempt = (request.path == '/api/presence/heartbeat' or request.path == '/api/unread-counts' or
+                          request.path.startswith('/api/live-calls/') or
                           (request.path.startswith('/api/tutor-sessions/') and
                            (request.path.endswith('/messages') or request.path.endswith('/voice-signals') or request.path.endswith('/status'))))
                 if not exempt:
@@ -1147,7 +1379,7 @@ def prevent_stale_session_pages(response):
     response.headers.setdefault('Referrer-Policy', 'no-referrer')
     response.headers.setdefault('X-Content-Type-Options', 'nosniff')
     response.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
-    response.headers.setdefault('Permissions-Policy', 'camera=(), microphone=(self), geolocation=(), payment=(), usb=()')
+    response.headers.setdefault('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=(), payment=(), usb=()')
     response.headers.setdefault('Cross-Origin-Opener-Policy', 'same-origin')
     if app.config.get('SESSION_COOKIE_SECURE'):
         response.headers.setdefault('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
@@ -1200,6 +1432,139 @@ def setting_int(key, default=0):
 
 def set_setting(c, key, value):
     c.execute('INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(str(key),str(value)))
+
+
+# Chat attachments are the only shared assets with timed deletion. Course media,
+# group documents and workspace files are intentionally outside this allowlist.
+CHAT_MEDIA_CONTEXTS = {
+    'community_message': 'community_messages',
+    'direct_message': 'direct_messages',
+    'group_message': 'group_messages',
+    'workspace_message': 'tutor_workspace_messages',
+}
+CHAT_TEXT_TABLES = (
+    ('community_messages', 'community_message'),
+    ('direct_messages', 'direct_message'),
+    ('group_messages', 'group_message'),
+    ('tutor_workspace_messages', 'workspace_message'),
+    ('tutor_session_messages', None),
+    ('duel_room_messages', None),
+    ('competition_room_messages', None),
+)
+
+
+def _queue_chat_file(files_to_remove, stored_name):
+    """Collect a plain basename; unlink only after the related DB deletion commits."""
+    name = str(stored_name or '').strip()
+    if name and Path(name).name == name and name not in {'.', '..'}:
+        files_to_remove.append(name)
+
+
+def _unlink_retained_chat_files(files_to_remove, c=None):
+    # Never unlink a path still referenced by any course/resource/payment/document
+    # record or by a newer media row, even if a legacy duplicate filename exists.
+    reference_query = """SELECT 1 FROM shared_media_assets WHERE stored_name=?
+      UNION ALL SELECT 1 FROM tutor_session_media WHERE stored_name=?
+      UNION ALL SELECT 1 FROM resources WHERE stored_name=?
+      UNION ALL SELECT 1 FROM group_documents WHERE stored_name=?
+      UNION ALL SELECT 1 FROM tutor_workspace_files WHERE stored_name=?
+      UNION ALL SELECT 1 FROM assignment_submissions WHERE stored_name=?
+      UNION ALL SELECT 1 FROM token_payment_requests WHERE proof_stored=? LIMIT 1"""
+    for stored_name in set(files_to_remove or ()):
+        try:
+            if Path(str(stored_name)).name != stored_name or stored_name in {'.', '..'}:
+                continue
+            if c is not None and c.execute(reference_query, (stored_name,) * 7).fetchone():
+                continue
+            (UPLOADS / stored_name).unlink(missing_ok=True)
+        except Exception as exc:
+            app.logger.warning('Impossible de supprimer un fichier de chat expiré (%s)', type(exc).__name__)
+
+
+def _delete_chat_asset_records(c, *, context_type, context_id, table=None, files_to_remove):
+    """Delete the media records attached to one chat message; only allowlisted contexts."""
+    if context_type not in CHAT_MEDIA_CONTEXTS:
+        return 0
+    if table:
+        c.execute(
+            f"UPDATE {table} SET attachment_asset_id=NULL, "
+            "message=CASE WHEN TRIM(message) IN ('Média partagé','Media partage','Média partagé.') "
+            "THEN 'Média expiré automatiquement.' ELSE message END WHERE id=?",
+            (context_id,))
+    assets = c.execute('SELECT id,stored_name FROM shared_media_assets WHERE context_type=? AND context_id=?',
+                       (context_type, context_id)).fetchall()
+    for asset in assets:
+        _queue_chat_file(files_to_remove, asset['stored_name'])
+        c.execute('DELETE FROM shared_media_assets WHERE id=? AND context_type=?', (asset['id'], context_type))
+    return len(assets)
+
+
+def cleanup_chat_retention(c):
+    """Prune old chat messages/media; preserve accounts, system records and all course files."""
+    result = {'messages_deleted': 0, 'media_deleted': 0, 'files_to_remove': []}
+    media_enabled = bot_setting_enabled(c, 'chat_media_cleanup_enabled', True)
+    text_enabled = bot_setting_enabled(c, 'chat_text_cleanup_enabled', True)
+    media_minutes = max(1, min(43200, setting_int('chat_media_retention_minutes', 15)))
+    text_days = max(1, min(3650, setting_int('chat_message_retention_days', 30)))
+    stamp_dt = datetime.now(timezone.utc)
+
+    if media_enabled:
+        media_cutoff = (stamp_dt - timedelta(minutes=media_minutes)).isoformat(timespec='seconds')
+        contexts = tuple(CHAT_MEDIA_CONTEXTS.keys())
+        placeholders = ','.join('?' for _ in contexts)
+        rows = c.execute(
+            f"SELECT id,context_type,context_id,stored_name FROM shared_media_assets "
+            f"WHERE context_type IN ({placeholders}) AND created_at<? ORDER BY id LIMIT 500",
+            (*contexts, media_cutoff)).fetchall()
+        for asset in rows:
+            table = CHAT_MEDIA_CONTEXTS.get(asset['context_type'])
+            if table:
+                c.execute(
+                    f"UPDATE {table} SET attachment_asset_id=NULL, "
+                    "message=CASE WHEN TRIM(message) IN ('Média partagé','Media partage','Média partagé.') "
+                    "THEN 'Média expiré automatiquement.' ELSE message END WHERE id=?",
+                    (asset['context_id'],))
+            _queue_chat_file(result['files_to_remove'], asset['stored_name'])
+            c.execute('DELETE FROM shared_media_assets WHERE id=? AND context_type=?',
+                      (asset['id'], asset['context_type']))
+            result['media_deleted'] += 1
+
+        # These are attachments in tutor session chats. Pedagogical journals, lesson
+        # material, evaluations and the underlying session records are not touched.
+        tutor_files = c.execute(
+            "SELECT id,message_id,stored_name FROM tutor_session_media WHERE created_at<? ORDER BY id LIMIT 500",
+            (media_cutoff,)).fetchall()
+        for item in tutor_files:
+            _queue_chat_file(result['files_to_remove'], item['stored_name'])
+            c.execute(
+                "UPDATE tutor_session_messages SET message=CASE WHEN TRIM(message) IN ('Média partagé','Media partage','Média partagé.') "
+                "THEN 'Média expiré automatiquement.' ELSE message END WHERE id=?",
+                (item['message_id'],))
+            c.execute('DELETE FROM tutor_session_media WHERE id=?', (item['id'],))
+            result['media_deleted'] += 1
+
+    if text_enabled:
+        text_cutoff = (stamp_dt - timedelta(days=text_days)).isoformat(timespec='seconds')
+        # Batches prevent a cleanup from blocking ordinary page requests for too long.
+        for table, context_type in CHAT_TEXT_TABLES:
+            rows = c.execute(f'SELECT id FROM {table} WHERE created_at<? ORDER BY id LIMIT 250',
+                             (text_cutoff,)).fetchall()
+            for item in rows:
+                message_id = int(item['id'])
+                if context_type:
+                    result['media_deleted'] += _delete_chat_asset_records(
+                        c, context_type=context_type, context_id=message_id, table=table,
+                        files_to_remove=result['files_to_remove'])
+                if table == 'tutor_session_messages':
+                    session_files = c.execute(
+                        'SELECT id,stored_name FROM tutor_session_media WHERE message_id=?', (message_id,)).fetchall()
+                    for media in session_files:
+                        _queue_chat_file(result['files_to_remove'], media['stored_name'])
+                        c.execute('DELETE FROM tutor_session_media WHERE id=?', (media['id'],))
+                        result['media_deleted'] += 1
+                c.execute(f'DELETE FROM {table} WHERE id=?', (message_id,))
+                result['messages_deleted'] += 1
+    return result
 
 def record_platform_event(c, event_key, event_type, reference_type='', reference_id=None, user_id=None, tokens_delta=0, fcfa_delta=0, description=''):
     """Idempotent internal audit ledger; does not replace bank/operator statements."""
@@ -1340,34 +1705,122 @@ def _utc_dt(value):
 
 
 def session_pedagogy_check(c, session_id):
-    """Returns the missing requirements that block automatic tutor payout."""
+    """Return objective requirements blocking an owner's tutor payout."""
     missing=[]
     row=c.execute('SELECT tutor_id,student_id,lesson_started_at FROM tutor_sessions WHERE id=?',(session_id,)).fetchone()
     if not row:
         return ['Séance introuvable.']
     lesson=c.execute('SELECT title,objectives,content FROM tutor_session_lessons WHERE session_id=?',(session_id,)).fetchone()
     if not lesson or len((lesson['content'] or '').strip()) < 120 or len((lesson['objectives'] or '').strip()) < 10:
-        missing.append('le cours de séance (objectifs et contenu pédagogique suffisamment détaillé)')
-    tutor_entries=c.execute("SELECT COUNT(*) FROM tutor_session_journal WHERE session_id=? AND author_id=? AND entry_type IN ('progress','exercise','feedback') AND created_at>=COALESCE(NULLIF(?,''),'')",(session_id,row['tutor_id'],row['lesson_started_at'] or '')).fetchone()[0]
+        missing.append('le mini-cours (objectifs et contenu pédagogique suffisamment détaillé)')
+    start=row['lesson_started_at'] or ''
+    if start:
+        tutor_entries=c.execute("SELECT COUNT(*) FROM tutor_session_journal WHERE session_id=? AND author_id=? AND entry_type IN ('progress','exercise','feedback') AND created_at>=?",(session_id,row['tutor_id'],start)).fetchone()[0]
+        tutor_messages=c.execute("SELECT COUNT(*) FROM tutor_session_messages WHERE session_id=? AND sender_id=? AND created_at>=?",(session_id,row['tutor_id'],start)).fetchone()[0]
+        # Presence is measured only from same-site page heartbeats; it is not proof of attention.
+        min_presence_percent=max(0,min(100,setting_int('tutor_session_presence_min_percent',30)))
+        if min_presence_percent>0:
+            presence=c.execute('SELECT visible_seconds,last_page FROM tutor_session_presence WHERE session_id=? AND user_id=?',(session_id,row['tutor_id'])).fetchone()
+            observed=int(presence['visible_seconds'] or 0) if presence else 0
+            required=int(max(1,int(row['duration_hours'] or 1)*3600)*min_presence_percent/100)
+            if observed<required:
+                missing.append(f'présence du tuteur dans la page de séance visible : {observed//60} min constatées sur au moins {max(1,required//60)} min requises ({min_presence_percent} % du créneau)')
+    else:
+        tutor_entries=0; tutor_messages=0
     if tutor_entries < 1:
         missing.append('au moins une entrée de journal rédigée par le tuteur pendant la séance')
-    start=row['lesson_started_at'] or ''
-    tutor_messages=c.execute("SELECT COUNT(*) FROM tutor_session_messages WHERE session_id=? AND sender_id=? AND created_at>=COALESCE(NULLIF(?,''),'')",(session_id,row['tutor_id'],start)).fetchone()[0]
     if tutor_messages < 1:
-        missing.append('au moins une intervention du tuteur dans le salon')
-    assessments=c.execute('SELECT kind,questions_json,status FROM tutor_session_assessments WHERE session_id=?',(session_id,)).fetchall()
-    by_kind={a['kind']:a for a in assessments if a['status']=='published'}
+        missing.append('au moins une intervention du tuteur dans le salon synchrone')
+    tasks=c.execute("SELECT * FROM tutor_session_assessment_items WHERE session_id=? AND status='published' ORDER BY kind,slot_no",(session_id,)).fetchall()
     min_eval=setting_int('tutor_session_evaluation_min_questions',5)
     min_homework=setting_int('tutor_session_homework_min_questions',10)
-    for kind,label,min_count in [('evaluation','une évaluation',min_eval),('homework','un devoir',min_homework)]:
-        item=by_kind.get(kind)
+    evaluations={int(a['slot_no']):a for a in tasks if a['kind']=='evaluation'}
+    for slot,label in ((1,'première évaluation'),(2,'deuxième évaluation')):
+        item=evaluations.get(slot)
         try: questions=json.loads(item['questions_json']) if item else []
         except (ValueError,TypeError): questions=[]
-        if not item or len(questions)<min_count:
-            missing.append(f'{label} publiée avec au moins {min_count} questions et réponses attendues')
+        if not item or len(questions)<min_eval:
+            missing.append(f'{label} publiée avec au moins {min_eval} questions complètes')
         elif any(not str(q.get('prompt','')).strip() or not str(q.get('expected_answer','')).strip() or not str(q.get('explanation','')).strip() for q in questions):
             missing.append(f'{label} avec réponse attendue et explication pour chaque question')
+    homework=next((a for a in tasks if a['kind']=='homework' and int(a['slot_no'])==1),None)
+    try: homework_questions=json.loads(homework['questions_json']) if homework else []
+    except (ValueError,TypeError): homework_questions=[]
+    if not homework or len(homework_questions)<min_homework:
+        missing.append(f'au moins un devoir publié avec {min_homework} questions complètes')
+    elif any(not str(q.get('prompt','')).strip() or not str(q.get('expected_answer','')).strip() or not str(q.get('explanation','')).strip() for q in homework_questions):
+        missing.append('le devoir doit avoir une réponse attendue et une explication pour chaque question')
     return missing
+
+
+def session_preparation_check(c, session_id):
+    """Requirements that must be completed before the tutor can press START."""
+    missing=[]
+    lesson=c.execute('SELECT objectives,content FROM tutor_session_lessons WHERE session_id=?',(session_id,)).fetchone()
+    if not lesson or len((lesson['objectives'] or '').strip())<10 or len((lesson['content'] or '').strip())<120:
+        missing.append('mini-cours avec objectifs et au moins 120 caractères de contenu')
+    tasks=c.execute("SELECT * FROM tutor_session_assessment_items WHERE session_id=? AND status='published'",(session_id,)).fetchall()
+    items={(r['kind'],int(r['slot_no'])):r for r in tasks}
+    min_eval=setting_int('tutor_session_evaluation_min_questions',5)
+    min_homework=setting_int('tutor_session_homework_min_questions',10)
+    for slot,label in ((1,'première évaluation'),(2,'deuxième évaluation')):
+        item=items.get(('evaluation',slot))
+        try: questions=json.loads(item['questions_json']) if item else []
+        except (TypeError,ValueError): questions=[]
+        if not item or len(questions)<min_eval or any(not str(q.get('prompt','')).strip() or not str(q.get('expected_answer','')).strip() or not str(q.get('explanation','')).strip() for q in questions):
+            missing.append(f'{label} complète (minimum {min_eval} questions)')
+    item=items.get(('homework',1))
+    try: questions=json.loads(item['questions_json']) if item else []
+    except (TypeError,ValueError): questions=[]
+    if not item or len(questions)<min_homework or any(not str(q.get('prompt','')).strip() or not str(q.get('expected_answer','')).strip() or not str(q.get('explanation','')).strip() for q in questions):
+        missing.append(f'un devoir complet (minimum {min_homework} questions)')
+    return missing
+
+
+def _session_presence_summary(c, session_id):
+    rows=c.execute("SELECT p.*,u.display_name,u.role FROM tutor_session_presence p JOIN users u ON u.id=p.user_id WHERE p.session_id=? ORDER BY p.user_id",(session_id,)).fetchall()
+    return [{'user_id':int(r['user_id']),'display_name':r['display_name'],'role':r['role'],
+             'first_seen_at':r['first_seen_at'],'last_seen_at':r['last_seen_at'],'last_page':r['last_page'],
+             'heartbeat_count':int(r['heartbeat_count'] or 0),'visible_seconds':int(r['visible_seconds'] or 0),
+             'hidden_seconds':int(r['hidden_seconds'] or 0),'last_visible':bool(r['last_visible'])} for r in rows]
+
+
+def generate_tutor_session_report(c, session_id):
+    """Build a bot report for owner review; records metadata, never AV media."""
+    row=c.execute('SELECT * FROM tutor_sessions WHERE id=?',(session_id,)).fetchone()
+    if not row:
+        return None
+    missing=session_pedagogy_check(c,session_id)
+    tasks=c.execute("SELECT kind,slot_no,title,questions_json,status,created_at,updated_at FROM tutor_session_assessment_items WHERE session_id=? ORDER BY kind,slot_no",(session_id,)).fetchall()
+    evaluations=[t for t in tasks if t['kind']=='evaluation' and t['status']=='published']
+    homework=[t for t in tasks if t['kind']=='homework' and t['status']=='published']
+    presence=_session_presence_summary(c,session_id)
+    tutor_presence=next((p for p in presence if p['user_id']==int(row['tutor_id'])),None)
+    student_presence=next((p for p in presence if p['user_id']==int(row['student_id'])),None)
+    details={
+        'session_id':int(session_id),'subject':row['subject'],'duration_hours':int(row['duration_hours']),
+        'scheduled_start_at':row['scheduled_start_at'] or '', 'lesson_started_at':row['lesson_started_at'] or '',
+        'lesson_ends_at':row['lesson_ends_at'] or '', 'student_confirm':row['student_confirm'], 'tutor_confirm':row['tutor_confirm'],
+        'pedagogical_missing':missing,'published_evaluations':len(evaluations),'published_homeworks':len(homework),
+        'evaluations':[{'slot_no':int(t['slot_no']),'title':t['title'],'question_count':len(json.loads(t['questions_json'] or '[]'))} for t in evaluations],
+        'homework':[{'title':t['title'],'question_count':len(json.loads(t['questions_json'] or '[]'))} for t in homework],
+        'presence':presence,
+        'presence_note':'Les durées proviennent de battements de présence de la page synchronisée ; elles ne prouvent pas à elles seules l’attention réelle et aucune caméra/micro n’est enregistrée.',
+        'tutor_seen_seconds':int((tutor_presence or {}).get('visible_seconds',0)),
+        'student_seen_seconds':int((student_presence or {}).get('visible_seconds',0)),
+        'tutor_last_page':(tutor_presence or {}).get('last_page',''), 'student_last_page':(student_presence or {}).get('last_page','')
+    }
+    pedagogical_compliant=0 if missing else 1
+    if row['student_confirm']==1 and row['tutor_confirm']==1 and pedagogical_compliant:
+        summary='Les deux participants ont confirmé la réalisation. Les contrôles pédagogiques requis sont présents. Paiement toujours bloqué en caisse jusqu’à la décision explicite du propriétaire.'
+    elif row['student_confirm']==1 and row['tutor_confirm']==1:
+        summary='Les deux participants ont confirmé la réalisation, mais un ou plusieurs contrôles pédagogiques sont incomplets. Le paiement reste bloqué ; examen du propriétaire requis.'
+    else:
+        summary='Les réponses de confirmation ne sont pas toutes positives. Le bot recommande de rembourser l’élève, sauf examen du dossier par le propriétaire.'
+    summary += f" Présence technique détectée : tuteur {details['tutor_seen_seconds']} s ; élève {details['student_seen_seconds']} s. Cette mesure indique la visibilité de la page synchronisée, pas l’attention réelle."
+    c.execute("INSERT INTO tutor_session_reports(session_id,summary,details_json,pedagogical_compliant,student_confirm,tutor_confirm,owner_status,generated_at) VALUES(?,?,?,?,?,?, 'pending', ?) ON CONFLICT(session_id) DO UPDATE SET summary=excluded.summary,details_json=excluded.details_json,pedagogical_compliant=excluded.pedagogical_compliant,student_confirm=excluded.student_confirm,tutor_confirm=excluded.tutor_confirm,owner_status=CASE WHEN tutor_session_reports.owner_status IN ('paid','refunded') THEN tutor_session_reports.owner_status ELSE 'pending' END,generated_at=excluded.generated_at",
+      (session_id,summary,json.dumps(details,ensure_ascii=False),pedagogical_compliant,row['student_confirm'],row['tutor_confirm'],now()))
+    return {'summary':summary,'details':details,'pedagogical_compliant':bool(pedagogical_compliant),'missing':missing}
 
 
 def refresh_session_lifecycle(c, session_id):
@@ -1470,7 +1923,7 @@ def onboarding_complete():
     c.commit()
     if request.accept_mimetypes.best == 'application/json' or request.is_json:
         return jsonify({'ok':True})
-    target = url_for('admin') if g.user['role'] in ('owner','admin') else url_for('dashboard')
+    target = url_for('owner_control_center') if g.user['role']=='owner' else (url_for('admin') if g.user['role']=='admin' else url_for('dashboard'))
     return redirect(target)
 
 
@@ -2593,9 +3046,14 @@ def bulk_users():
         log_action('bulk_user_'+action,'user',uid,'action groupée du propriétaire'); changed+=1
     c.commit(); flash(f'{changed} compte(s) traité(s). Le compte propriétaire est exclu des actions groupées.','success'); return redirect(url_for('admin'))
 
+@app.route('/owner/advanced-console', endpoint='owner_advanced_console')
 @app.route('/admin')
 @roles_required('owner','admin')
 def admin():
+    if g.user['role']=='owner' and request.path == '/admin':
+        return redirect(url_for('owner_control_center'))
+    if g.user['role']=='admin' and request.path != '/admin':
+        abort(403)
     c=get_db()
     can_review_accounts = g.user['role']=='owner' or admin_has_permission('approve_accounts') or admin_has_permission('reject_accounts')
     pending_users=c.execute("SELECT * FROM users WHERE status='pending' ORDER BY created_at").fetchall() if can_review_accounts else []
@@ -3036,7 +3494,7 @@ def community():
     if g.user['role']=='owner':
         pending_media_count=int(c.execute("SELECT COUNT(*) FROM shared_media_assets WHERE status='pending'").fetchone()[0])
     c.execute("UPDATE notifications SET read_at=COALESCE(read_at,?) WHERE user_id=? AND kind='community_message' AND read_at IS NULL",(now(),g.user['id'])); c.commit()
-    return render_template('community.html',messages=messages,users=users,chat_open=chat_open,notification_pref=pref,pending_media_count=pending_media_count)
+    return render_template('community.html',messages=messages,users=users,chat_open=chat_open,notification_pref=pref,pending_media_count=pending_media_count,live_call_context_type='community',live_call_context_id=0,live_call_candidates=users[:200])
 
 @app.route('/api/community/messages')
 @login_required
@@ -3187,7 +3645,7 @@ def direct_chat(user_id):
     c.execute('UPDATE direct_messages SET read_at=? WHERE sender_id=? AND recipient_id=? AND read_at IS NULL',(now(),user_id,g.user['id']))
     c.execute("UPDATE notifications SET read_at=COALESCE(read_at,?) WHERE user_id=? AND kind='direct_message' AND target_url=?",(now(),g.user['id'],url_for('direct_chat',user_id=user_id)))
     messages=c.execute('SELECT d.*,u.role AS sender_role,a.original_name AS attachment_name,a.mime_type AS attachment_mime,a.status AS attachment_status,a.certification_label AS attachment_certification_label FROM direct_messages d JOIN users u ON u.id=d.sender_id LEFT JOIN shared_media_assets a ON a.id=d.attachment_asset_id WHERE (d.sender_id=? AND d.recipient_id=?) OR (d.sender_id=? AND d.recipient_id=?) ORDER BY d.id LIMIT 300',(g.user['id'],user_id,user_id,g.user['id'])).fetchall(); c.commit()
-    return render_template('direct_chat.html',target=target,messages=messages)
+    return render_template('direct_chat.html',target=target,messages=messages,live_call_context_type='direct',live_call_context_id=target['id'],live_call_candidates=[target])
 
 @app.route('/messages')
 @login_required
@@ -3370,31 +3828,69 @@ def chat_media_view(asset_id):
 @roles_required('owner')
 def owner_bot_settings():
     c=get_db()
-    defaults={
+    checkbox_defaults={
       'bot_owner_notifications':'1',
       'bot_prioritize_media':'1',
       'bot_flag_suspicious_messages':'1',
       'bot_notify_uploaders':'1',
       'bot_auto_certify_community_media':'0',
+      'chat_media_cleanup_enabled':'1',
+      'chat_text_cleanup_enabled':'1',
     }
     if request.method=='POST':
-        for key in defaults:
-            value='1' if request.form.get(key)=='on' else '0'
-            set_setting(c,key,value)
-        log_action('bot_settings_updated','settings',None,'tâches du Bot Campus mises à jour par le propriétaire')
+        try:
+            text_days=int(request.form.get('chat_message_retention_days','30'))
+            media_minutes=int(request.form.get('chat_media_retention_minutes','15'))
+            presence_percent=int(request.form.get('tutor_session_presence_min_percent','30'))
+        except (TypeError,ValueError):
+            flash('Les durées et le seuil de présence doivent être des nombres entiers. Aucun paramètre n’a été modifié.','danger')
+            return redirect(url_for('owner_bot_settings'))
+        if not 1 <= text_days <= 3650 or not 1 <= media_minutes <= 43200 or not 0 <= presence_percent <= 100:
+            flash('Paramètre invalide : les messages doivent être conservés de 1 à 3650 jours, les médias de 1 à 43200 minutes et le seuil de présence de 0 à 100 %. Aucun paramètre n’a été modifié.','danger')
+            return redirect(url_for('owner_bot_settings'))
+        for key in checkbox_defaults:
+            set_setting(c,key,'1' if request.form.get(key)=='on' else '0')
+        set_setting(c,'chat_message_retention_days',str(text_days))
+        set_setting(c,'chat_media_retention_minutes',str(media_minutes))
+        set_setting(c,'tutor_session_presence_min_percent',str(presence_percent))
+        log_action('bot_settings_updated','settings',None,'tâches Bot Campus et règles de rétention des chats mises à jour')
         c.commit()
-        flash('Les paramètres du Bot Campus ont été enregistrés. La validation automatique ne s’applique qu’aux nouveaux médias, sauf si tu lances un contrôle du stock en attente.','success')
+        flash('Paramètres enregistrés. Les comptes, données système et médias des cours ne sont pas soumis au nettoyage des chats.','success')
         return redirect(url_for('owner_bot_settings'))
-    settings={key:bot_setting_enabled(c,key,default=='1') for key,default in defaults.items()}
+    settings={key:bot_setting_enabled(c,key,default=='1') for key,default in checkbox_defaults.items()}
+    settings['chat_message_retention_days']=max(1,min(3650,setting_int('chat_message_retention_days',30)))
+    settings['chat_media_retention_minutes']=max(1,min(43200,setting_int('chat_media_retention_minutes',15)))
+    settings['tutor_session_presence_min_percent']=max(0,min(100,setting_int('tutor_session_presence_min_percent',30)))
+    media_cutoff=(datetime.now(timezone.utc)-timedelta(minutes=settings['chat_media_retention_minutes'])).isoformat(timespec='seconds')
+    text_cutoff=(datetime.now(timezone.utc)-timedelta(days=settings['chat_message_retention_days'])).isoformat(timespec='seconds')
     stats={
       'pending_shared':int(c.execute("SELECT COUNT(*) FROM shared_media_assets WHERE status='pending'").fetchone()[0]),
       'pending_community':int(c.execute("SELECT COUNT(*) FROM shared_media_assets WHERE status='pending' AND context_type='community_message'").fetchone()[0]),
       'pending_session':int(c.execute("SELECT COUNT(*) FROM tutor_session_media WHERE status='pending'").fetchone()[0]),
       'certified_auto':int(c.execute("SELECT COUNT(*) FROM shared_media_assets WHERE status='certified' AND certification_label LIKE 'Contrôle technique automatique%'").fetchone()[0]),
+      'chat_media_candidates':int(c.execute("SELECT COUNT(*) FROM shared_media_assets WHERE context_type IN ('community_message','direct_message','group_message','workspace_message') AND created_at<?",(media_cutoff,)).fetchone()[0]) + int(c.execute("SELECT COUNT(*) FROM tutor_session_media WHERE created_at<?",(media_cutoff,)).fetchone()[0]),
+      'chat_message_candidates':sum(int(c.execute(f'SELECT COUNT(*) FROM {table} WHERE created_at<?',(text_cutoff,)).fetchone()[0]) for table,_ in CHAT_TEXT_TABLES),
     }
-    recent_bot_actions=c.execute("SELECT a.id,a.action,a.object_type,a.object_id,a.details,a.created_at,u.display_name AS actor_name FROM activity_log a LEFT JOIN users u ON u.id=a.actor_id WHERE a.action IN ('bot_media_technical_validation','bot_media_backlog_processed','bot_settings_updated') ORDER BY a.id DESC LIMIT 15").fetchall()
+    recent_bot_actions=c.execute("SELECT a.id,a.action,a.object_type,a.object_id,a.details,a.created_at,u.display_name AS actor_name FROM activity_log a LEFT JOIN users u ON u.id=a.actor_id WHERE a.action IN ('bot_media_technical_validation','bot_media_backlog_processed','bot_settings_updated','chat_retention_cleanup','chat_retention_cleanup_manual','chat_retention_cleanup_requested') ORDER BY a.id DESC LIMIT 20").fetchall()
     return render_template('owner_bot_settings.html',settings=settings,stats=stats,recent_bot_actions=recent_bot_actions)
 
+
+@app.route('/owner/bot-settings/cleanup-now', methods=['POST'])
+@roles_required('owner')
+def owner_bot_cleanup_retention_now():
+    c=get_db()
+    result=cleanup_chat_retention(c)
+    if result['messages_deleted'] or result['media_deleted']:
+        record_bot_action(c, 'chat_retention_cleanup_manual', 'chat_content', None,
+            f"Nettoyage manuel selon les durées configurées : messages={result['messages_deleted']}, médias={result['media_deleted']}. Comptes, données système et médias des cours préservés.")
+    set_setting(c,'chat_cleanup_last_run',now())
+    c.commit()
+    _unlink_retained_chat_files(result['files_to_remove'], c)
+    log_action('chat_retention_cleanup_requested','chat_content',None,
+        f"Nettoyage manuel terminé : messages={result['messages_deleted']}, médias={result['media_deleted']}")
+    c.commit()
+    flash(f"Nettoyage terminé : {result['messages_deleted']} ancien(s) message(s) et {result['media_deleted']} média(s) de chat supprimé(s). Les comptes, données système et médias des cours sont conservés.",'success')
+    return redirect(url_for('owner_bot_settings'))
 
 @app.route('/owner/bot-settings/run-media-validation', methods=['POST'])
 @roles_required('owner')
@@ -4804,47 +5300,71 @@ def _delete_workspace(c, workspace, reason='Le tuteur a quitté le salon.'):
 
 def cleanup_expired_workspaces(c):
     cutoff=(datetime.now(timezone.utc)-timedelta(seconds=150)).isoformat(timespec='seconds')
-    stale=c.execute("SELECT * FROM tutor_workspaces WHERE status='active' AND tutor_seen_at<?",(cutoff,)).fetchall()
-    for workspace in stale: _delete_workspace(c,workspace,'Le signal du tuteur a expiré après une période d’inactivité.')
+    stale=list(c.execute("SELECT * FROM tutor_workspaces WHERE status='active' AND tutor_seen_at<?",(cutoff,)).fetchall())
+    ended=c.execute("""SELECT w.* FROM tutor_workspaces w JOIN tutor_sessions s ON s.id=w.tutor_session_id
+        WHERE w.status='active' AND w.tutor_session_id IS NOT NULL
+        AND (s.status<>'in_progress' OR s.pedagogical_stage<>'live')""").fetchall()
+    legacy=c.execute("SELECT * FROM tutor_workspaces WHERE status='active' AND tutor_session_id IS NULL").fetchall()
+    seen={int(row['id']) for row in stale}
+    for row in list(ended)+list(legacy):
+        if int(row['id']) not in seen: stale.append(row); seen.add(int(row['id']))
+    ended_ids={int(row['id']) for row in ended}
+    legacy_ids={int(row['id']) for row in legacy}
+    for workspace in stale:
+        if int(workspace['id']) in legacy_ids:
+            reason='Ancien salon non associé à une séance payante : fermeture selon la nouvelle politique commerciale.'
+        elif int(workspace['id']) in ended_ids:
+            reason='La séance payée associée est terminée.'
+        else:
+            reason='Le signal du tuteur a expiré après une période d’inactivité.'
+        _delete_workspace(c,workspace,reason)
     if stale: c.commit()
 
 @app.route('/workspaces',methods=['GET','POST'])
 @login_required
 def workspaces_page():
     c=get_db(); cleanup_expired_workspaces(c)
-    role=g.user['role']; active=[]
+    role=g.user['role']; eligible_sessions=[]
     if role in ('teacher','owner','admin'):
         active=c.execute("SELECT w.*,u.display_name AS tutor_name,(SELECT COUNT(*) FROM tutor_workspace_members m WHERE m.workspace_id=w.id AND m.status<>'left') AS member_count FROM tutor_workspaces w JOIN users u ON u.id=w.tutor_id WHERE w.status='active' AND (w.tutor_id=? OR ? IN ('owner','admin')) ORDER BY w.created_at DESC",(g.user['id'],role)).fetchall()
     else:
         active=c.execute("SELECT w.*,u.display_name AS tutor_name,(SELECT COUNT(*) FROM tutor_workspace_members m WHERE m.workspace_id=w.id AND m.status<>'left') AS member_count FROM tutor_workspaces w JOIN users u ON u.id=w.tutor_id JOIN tutor_workspace_members m ON m.workspace_id=w.id WHERE w.status='active' AND m.user_id=? AND m.status<>'left' ORDER BY w.created_at DESC",(g.user['id'],)).fetchall()
-    learners=c.execute("SELECT id,display_name,username FROM users WHERE role='learner' AND status='approved' ORDER BY display_name LIMIT 500").fetchall() if role in ('teacher','owner') else []
+    if role=='teacher':
+        eligible_sessions=c.execute("""SELECT s.*,st.display_name AS student_name FROM tutor_sessions s JOIN users st ON st.id=s.student_id
+            WHERE s.tutor_id=? AND s.status='in_progress' AND s.pedagogical_stage='live'
+            AND s.session_mode IN ('private_room','video_private_room','audio_private_room')
+            AND NOT EXISTS(SELECT 1 FROM tutor_workspaces w WHERE w.tutor_session_id=s.id AND w.status='active')
+            ORDER BY s.lesson_started_at DESC LIMIT 50""",(g.user['id'],)).fetchall()
     if request.method=='POST':
-        if role not in ('teacher','owner'): abort(403)
-        name=request.form.get('name','').strip()[:120]; subject=request.form.get('subject','').strip()[:100]; description=request.form.get('description','').strip()[:1200]
-        try: invite_ids=sorted(set(int(x) for x in request.form.getlist('learner_ids') if x.isdigit()))[:20]
-        except ValueError: invite_ids=[]
-        valid_ids=[r['id'] for r in c.execute("SELECT id FROM users WHERE role='learner' AND status='approved' AND id IN (%s)" % (','.join('?' for _ in invite_ids) or 'NULL'),tuple(invite_ids)).fetchall()] if invite_ids else []
-        if len(name)<4: flash('Le nom du salon doit comporter au moins 4 caractères.','danger')
-        elif not valid_ids: flash('Sélectionne au moins un étudiant approuvé à inviter.','danger')
+        if role!='teacher': abort(403)
+        name=request.form.get('name','').strip()[:120]; description=request.form.get('description','').strip()[:1200]
+        try: tutor_session_id=int(request.form.get('tutor_session_id','0'))
+        except ValueError: abort(400)
+        paid=c.execute("""SELECT s.*,st.display_name AS student_name FROM tutor_sessions s JOIN users st ON st.id=s.student_id
+            WHERE s.id=? AND s.tutor_id=? AND s.status='in_progress' AND s.pedagogical_stage='live'
+            AND s.session_mode IN ('private_room','video_private_room','audio_private_room')""",(tutor_session_id,g.user['id'])).fetchone()
+        if not paid:
+            flash('Un salon privé doit être créé depuis une séance payante active qui inclut ce service.','danger')
+        elif len(name)<4:
+            flash('Le nom du salon doit comporter au moins 4 caractères.','danger')
+        elif c.execute("SELECT 1 FROM tutor_workspaces WHERE tutor_session_id=? AND status='active'",(tutor_session_id,)).fetchone():
+            flash('Cette séance possède déjà un salon privé actif.','warning')
         else:
-            code=secrets.token_urlsafe(6).replace('-','').replace('_','')[:8].upper()
-            stamp=now(); cur=c.execute('INSERT INTO tutor_workspaces(name,subject,description,tutor_id,access_code,status,created_at,tutor_seen_at) VALUES(?,?,?,?,?,\'active\',?,?)',(name,subject,description,g.user['id'],code,stamp,stamp))
-            wid=cur.lastrowid
-            for uid in valid_ids:
-                c.execute('INSERT INTO tutor_workspace_members(workspace_id,user_id,invited_by,joined_at,status) VALUES(?,?,?,?,\'invited\')',(wid,uid,g.user['id'],stamp))
-                create_notification(c,uid,'workspace_invite','Invitation à un espace de travail',f"{g.user['display_name']} t’invite dans « {name} ». Code d’accès : {code}.",url_for('workspace_detail',workspace_id=wid),f'workspace-invite:{wid}:{uid}')
-            if g.user['role']!='owner':
-                notify_owner_action(c,f'workspace-created:{wid}','Nouvel espace privé créé',f"{g.user['display_name']} a créé l’espace « {name} » avec {len(valid_ids)} étudiant(s) invité(s).",url_for('workspaces_page'))
-            log_action('workspace_created','tutor_workspace',wid,f'invited={len(valid_ids)}'); c.commit()
-            flash(f"Salon créé. Le code d’accès est {code}; il a aussi été envoyé aux étudiants invités.",'success')
+            code=secrets.token_urlsafe(6).replace('-','').replace('_','')[:8].upper(); stamp=now()
+            cur=c.execute("INSERT INTO tutor_workspaces(name,subject,description,tutor_id,access_code,status,created_at,tutor_seen_at,tutor_session_id) VALUES(?,?,?,?,?,'active',?,?,?)",(name,paid['subject'],description,g.user['id'],code,stamp,stamp,tutor_session_id))
+            wid=cur.lastrowid; uid=int(paid['student_id'])
+            c.execute("INSERT INTO tutor_workspace_members(workspace_id,user_id,invited_by,joined_at,status) VALUES(?,?,?,?,'invited')",(wid,uid,g.user['id'],stamp))
+            create_notification(c,uid,'workspace_invite','Salon privé inclus dans ta séance payée',f"Ton tuteur {g.user['display_name']} t’invite dans « {name} ». Ce salon est associé à la séance #{tutor_session_id} déjà réservée et payée en jetons. Code : {code}.",url_for('workspace_detail',workspace_id=wid),f'workspace-invite:{wid}:{uid}')
+            log_action('workspace_created','tutor_workspace',wid,f'paid_session={tutor_session_id}; student={uid}')
+            c.commit(); flash(f"Salon privé lié à la séance payée. Code envoyé à l’élève : {code}.",'success')
             return redirect(url_for('workspace_detail',workspace_id=wid))
-    return render_template('workspaces.html',workspaces=active,learners=learners)
+    return render_template('workspaces.html',workspaces=active,eligible_sessions=eligible_sessions)
 
 @app.route('/workspaces/<int:workspace_id>',methods=['GET','POST'])
 @login_required
 def workspace_detail(workspace_id):
     c=get_db(); cleanup_expired_workspaces(c)
-    workspace=c.execute("SELECT w.*,u.display_name AS tutor_name,u.role AS tutor_role FROM tutor_workspaces w JOIN users u ON u.id=w.tutor_id WHERE w.id=? AND w.status='active'",(workspace_id,)).fetchone()
+    workspace=c.execute("SELECT w.*,u.display_name AS tutor_name,u.role AS tutor_role,s.price_tokens AS session_price_tokens,s.session_mode AS session_mode FROM tutor_workspaces w JOIN users u ON u.id=w.tutor_id LEFT JOIN tutor_sessions s ON s.id=w.tutor_session_id WHERE w.id=? AND w.status='active'",(workspace_id,)).fetchone()
     if not workspace: abort(404)
     tutor_access=(g.user['id']==workspace['tutor_id'])
     member=_workspace_member(c,workspace_id,g.user['id'])
@@ -4899,7 +5419,8 @@ def workspace_detail(workspace_id):
             if tutor_access: c.execute('UPDATE tutor_workspaces SET tutor_seen_at=? WHERE id=?',(now(),workspace_id))
             log_action('workspace_message_sent','tutor_workspace',workspace_id,'contenu omis du journal'); c.commit()
         return redirect(url_for('workspace_detail',workspace_id=workspace_id))
-    return render_template('workspace_detail.html',workspace=workspace,messages=messages,files=files,tutor_access=tutor_access,oversight_access=oversight_access,oversight_only=oversight_only,workspace_members=workspace_members)
+    live_call_candidates=c.execute("SELECT id,display_name,role FROM users WHERE status='approved' AND (id=? OR id IN (SELECT user_id FROM tutor_workspace_members WHERE workspace_id=? AND status='active')) ORDER BY display_name",(workspace['tutor_id'],workspace_id)).fetchall()
+    return render_template('workspace_detail.html',workspace=workspace,messages=messages,files=files,tutor_access=tutor_access,oversight_access=oversight_access,oversight_only=oversight_only,workspace_members=workspace_members,live_call_context_type='workspace',live_call_context_id=workspace_id,live_call_candidates=live_call_candidates)
 
 @app.route('/workspaces/<int:workspace_id>/heartbeat',methods=['POST'])
 @login_required
@@ -4966,14 +5487,15 @@ def chemistry_lab():
 @roles_required('owner','admin')
 def admin_action_queue():
     c=get_db(); owner=g.user['role']=='owner'; actions=[]
+    console_url = url_for('owner_advanced_console') if owner else url_for('admin')
     def add(key,label,count,url,allowed=True):
         if allowed and count:
             actions.append({'key':key,'label':label,'count':int(count),'url':url})
-    add('users','Comptes à approuver',c.execute("SELECT COUNT(*) FROM users WHERE status='pending'").fetchone()[0],url_for('admin')+'#inscriptions',owner or admin_has_permission('approve_accounts') or admin_has_permission('reject_accounts'))
-    add('courses','Cours à examiner',c.execute("SELECT COUNT(*) FROM courses WHERE status='pending_review'").fetchone()[0],url_for('admin')+'#soumissions',owner or admin_has_permission('review_courses') or admin_has_permission('manage_courses'))
+    add('users','Comptes à approuver',c.execute("SELECT COUNT(*) FROM users WHERE status='pending'").fetchone()[0],console_url+'#inscriptions',owner or admin_has_permission('approve_accounts') or admin_has_permission('reject_accounts'))
+    add('courses','Cours à examiner',c.execute("SELECT COUNT(*) FROM courses WHERE status='pending_review'").fetchone()[0],console_url+'#soumissions',owner or admin_has_permission('review_courses') or admin_has_permission('manage_courses'))
     add('tutors','Profils de tuteurs à valider',c.execute("SELECT COUNT(*) FROM tutor_profiles WHERE status='pending_review'").fetchone()[0],url_for('admin_tutor_profiles'),owner or admin_has_permission('manage_tutor_profiles'))
     add('groups','Demandes de groupes',c.execute("SELECT COUNT(*) FROM group_requests WHERE status='pending'").fetchone()[0],url_for('admin_group_requests'),owner or admin_has_permission('manage_groups'))
-    add('tokens','Demandes de jetons',c.execute("SELECT COUNT(*) FROM token_requests WHERE status='pending'").fetchone()[0],url_for('admin')+'#jetons',owner or admin_has_permission('manage_tokens'))
+    add('tokens','Demandes de jetons',c.execute("SELECT COUNT(*) FROM token_requests WHERE status='pending'").fetchone()[0],console_url+'#jetons',owner or admin_has_permission('manage_tokens'))
     add('reports','Signalements à examiner',c.execute("SELECT COUNT(*) FROM moderation_reports WHERE status='pending'").fetchone()[0],url_for('owner_reports') if owner else url_for('community_moderation'),owner or admin_has_permission('moderate_community'))
     if owner and bot_setting_enabled(c,'bot_prioritize_media',True):
         pending_media=int(c.execute("SELECT COUNT(*) FROM shared_media_assets WHERE status='pending'").fetchone()[0]) + int(c.execute("SELECT COUNT(*) FROM tutor_session_media WHERE status='pending'").fetchone()[0])
@@ -4984,6 +5506,115 @@ def admin_action_queue():
     add('cashouts','Conversions à payer',c.execute("SELECT COUNT(*) FROM cashout_requests WHERE status='pending'").fetchone()[0],url_for('owner_commerce')+'#retraits',owner)
     add('commerce_sessions','Séances commerciales à suivre',c.execute("SELECT COUNT(*) FROM tutor_sessions WHERE status IN ('requested','in_progress','awaiting_confirmation','disputed')").fetchone()[0],url_for('owner_commerce')+'#sessions',owner)
     return jsonify({'actions':actions,'total':sum(a['count'] for a in actions),'generated_at':now(),'refresh_seconds':5})
+
+
+@app.route('/owner/control-center')
+@roles_required('owner')
+def owner_control_center():
+    # A concise command center that links to owner operations without exposing private content.
+    c = get_db()
+    online_cutoff = (datetime.now(timezone.utc) - timedelta(seconds=75)).isoformat(timespec='seconds')
+    day_cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(timespec='seconds')
+    stats = {
+        'users_total': int(c.execute('SELECT COUNT(*) FROM users').fetchone()[0]),
+        'users_approved': int(c.execute("SELECT COUNT(*) FROM users WHERE status='approved'").fetchone()[0]),
+        'users_pending': int(c.execute("SELECT COUNT(*) FROM users WHERE status='pending'").fetchone()[0]),
+        'online_users': int(c.execute("SELECT COUNT(*) FROM user_presence p JOIN users u ON u.id=p.user_id WHERE u.status='approved' AND p.last_seen_at>=?", (online_cutoff,)).fetchone()[0]),
+        'courses_pending': int(c.execute("SELECT COUNT(*) FROM courses WHERE status='pending_review'").fetchone()[0]),
+        'access_pending': int(c.execute("SELECT COUNT(*) FROM course_access_requests WHERE status='pending'").fetchone()[0]),
+        'payments_pending': int(c.execute("SELECT COUNT(*) FROM token_payment_requests WHERE status IN ('awaiting_proof','pending_review')").fetchone()[0]),
+        'media_pending': int(c.execute("SELECT COUNT(*) FROM shared_media_assets WHERE status='pending'").fetchone()[0]) + int(c.execute("SELECT COUNT(*) FROM tutor_session_media WHERE status='pending'").fetchone()[0]),
+        'reports_open': int(c.execute("SELECT COUNT(*) FROM moderation_reports WHERE status='pending'").fetchone()[0]),
+        'active_calls': int(c.execute("SELECT COUNT(*) FROM live_calls WHERE status IN ('ringing','active')").fetchone()[0]),
+        'active_workspaces': int(c.execute("SELECT COUNT(*) FROM tutor_workspaces WHERE status='active'").fetchone()[0]),
+        'failed_logins': int(c.execute("SELECT COUNT(*) FROM activity_log WHERE action='login_failed' AND created_at>=?", (day_cutoff,)).fetchone()[0]),
+    }
+    bot_status = {
+        'notifications': bot_setting_enabled(c, 'bot_owner_notifications', True),
+        'priority_queue': bot_setting_enabled(c, 'bot_prioritize_media', True),
+        'suspicious_signals': bot_setting_enabled(c, 'bot_flag_suspicious_messages', True),
+        'auto_media_validation': bot_setting_enabled(c, 'bot_auto_certify_community_media', False),
+        'chat_cleanup': bot_setting_enabled(c, 'chat_media_cleanup_enabled', True),
+    }
+    return render_template('owner_control_center.html', stats=stats, bot_status=bot_status,
+                           database_mode='PostgreSQL' if using_postgres() else 'SQLite (mode local)')
+
+
+@app.route('/api/owner/live-feed')
+@roles_required('owner')
+def owner_live_feed():
+    # Operational feed only; never return private message bodies or call media.
+    c = get_db()
+    online_cutoff = (datetime.now(timezone.utc) - timedelta(seconds=75)).isoformat(timespec='seconds')
+    rows = c.execute('''SELECT a.id,a.action,a.object_type,a.object_id,a.created_at,
+                               COALESCE(u.display_name,'Bot Campus') AS actor_name
+                        FROM activity_log a LEFT JOIN users u ON u.id=a.actor_id
+                        ORDER BY a.id DESC LIMIT 10''').fetchall()
+    labels = {
+        'login_success': 'Connexion réussie', 'login_failed': 'Tentative de connexion refusée',
+        'user_registered': 'Nouvelle inscription', 'user_approved': 'Compte approuvé',
+        'user_rejected': 'Inscription refusée', 'user_role_changed': 'Rôle de compte modifié',
+        'user_status_toggled': 'Statut de compte modifié', 'course_created': 'Cours créé',
+        'course_submitted': 'Cours soumis pour examen', 'course_approved': 'Cours publié',
+        'course_rejected': 'Cours refusé', 'course_access_request_created': 'Demande d’accès à un cours',
+        'course_access_request_reviewed': 'Demande d’accès traitée', 'token_payment_requested': 'Demande de paiement reçue',
+        'token_payment_proof_uploaded': 'Justificatif de paiement envoyé', 'token_payment_reviewed': 'Paiement traité',
+        'shared_media_reviewed': 'Certification média traitée', 'bot_media_technical_validation': 'Bot Campus : média contrôlé',
+        'bot_settings_updated': 'Paramètres du bot modifiés', 'chat_retention_cleanup': 'Nettoyage automatique des chats',
+        'chat_retention_cleanup_manual': 'Nettoyage manuel des chats', 'live_call_created': 'Appel audio/vidéo lancé',
+        'live_call_ended': 'Appel audio/vidéo terminé', 'moderation_report_created': 'Nouveau signalement reçu',
+        'direct_message_reported': 'Message signalé pour examen', 'tutor_profile_submitted': 'Profil tuteur soumis',
+        'tutor_session_requested': 'Séance de tutorat demandée', 'page_area_changed': 'Activité de navigation',
+    }
+    object_labels = {'user':'compte', 'course':'cours', 'course_access_request':'demande d’accès',
+                     'token_payment':'paiement', 'shared_media_asset':'média', 'live_call':'appel',
+                     'settings':'paramètres', 'moderation_report':'signalement', 'tutor_session':'séance'}
+    events = []
+    for row in rows:
+        action = str(row['action'] or '')
+        raw_label = labels.get(action, action.replace('_', ' ').strip().capitalize() or 'Action enregistrée')
+        object_type = str(row['object_type'] or '')
+        # Do not send details, usernames, private message content, IPs or full page paths to this widget.
+        events.append({'id': int(row['id']), 'action': action, 'actor': str(row['actor_name'] or 'Bot Campus')[:80],
+                       'label': raw_label[:100], 'object': object_labels.get(object_type, object_type.replace('_',' ')[:40]),
+                       'created_at': str(row['created_at'] or '')})
+    online_areas = c.execute('''SELECT current_area,COUNT(*) AS total FROM user_presence p
+        JOIN users u ON u.id=p.user_id WHERE u.status='approved' AND p.last_seen_at>=?
+        GROUP BY current_area ORDER BY total DESC LIMIT 5''', (online_cutoff,)).fetchall()
+    def area_name(path):
+        path = str(path or '/')
+        rules = [('/owner/','Gestion propriétaire'),('/admin','Administration'),('/community/dm','Chat privé'),
+                 ('/community','Chat général'),('/messages','Messagerie'),('/courses','Cours'),('/lessons','Leçons'),
+                 ('/workspaces','Salons de travail'),('/competitions','Compétitions'),('/duels','Duels'),
+                 ('/wallet','Portefeuille'),('/tutor-sessions','Séances tuteur'),('/labs','Laboratoires')]
+        for prefix, label in rules:
+            if path.startswith(prefix): return label
+        return 'Autres espaces'
+    zone_counts = {}
+    for row in online_areas:
+        label = area_name(row['current_area'])
+        zone_counts[label] = zone_counts.get(label, 0) + int(row['total'])
+    online_count = int(c.execute("SELECT COUNT(*) FROM user_presence p JOIN users u ON u.id=p.user_id WHERE u.status='approved' AND p.last_seen_at>=?", (online_cutoff,)).fetchone()[0])
+    active_calls = int(c.execute("SELECT COUNT(*) FROM live_calls WHERE status IN ('ringing','active')").fetchone()[0])
+    pending_actions = int(c.execute("SELECT COUNT(*) FROM users WHERE status='pending'").fetchone()[0])
+    pending_actions += int(c.execute("SELECT COUNT(*) FROM courses WHERE status='pending_review'").fetchone()[0])
+    pending_actions += int(c.execute("SELECT COUNT(*) FROM tutor_profiles WHERE status='pending_review'").fetchone()[0])
+    pending_actions += int(c.execute("SELECT COUNT(*) FROM group_requests WHERE status='pending'").fetchone()[0])
+    pending_actions += int(c.execute("SELECT COUNT(*) FROM token_requests WHERE status='pending'").fetchone()[0])
+    pending_actions += int(c.execute("SELECT COUNT(*) FROM moderation_reports WHERE status='pending'").fetchone()[0])
+    pending_actions += int(c.execute("SELECT COUNT(*) FROM token_payment_requests WHERE status IN ('awaiting_proof','pending_review')").fetchone()[0])
+    pending_actions += int(c.execute("SELECT COUNT(*) FROM course_access_requests WHERE status='pending'").fetchone()[0])
+    pending_actions += int(c.execute("SELECT COUNT(*) FROM cashout_requests WHERE status='pending'").fetchone()[0])
+    pending_actions += int(c.execute("SELECT COUNT(*) FROM tutor_sessions WHERE status IN ('requested','in_progress','awaiting_confirmation','disputed')").fetchone()[0])
+    if bot_setting_enabled(c, 'bot_prioritize_media', True):
+        pending_actions += int(c.execute("SELECT COUNT(*) FROM shared_media_assets WHERE status='pending'").fetchone()[0])
+        pending_actions += int(c.execute("SELECT COUNT(*) FROM tutor_session_media WHERE status='pending'").fetchone()[0])
+    pending_actions += int(c.execute("SELECT COUNT(*) FROM tutor_workspaces WHERE status='active'").fetchone()[0])
+    return jsonify({'generated_at': now(), 'online_users': online_count, 'active_calls': active_calls,
+                    'pending_actions': pending_actions,
+                    'zones': [{'label': k, 'count': v} for k, v in list(zone_counts.items())[:4]],
+                    'events': events, 'refresh_seconds': 5,
+                    'privacy_note': 'Journal opérationnel uniquement : aucun contenu de message, audio ou vidéo n’est affiché.'})
 
 
 # -----------------------------------------------------------------------------
@@ -5032,8 +5663,13 @@ def owner_commerce():
     c.commit()
     pending_sessions=c.execute("SELECT s.*,st.display_name AS student_name,tt.display_name AS tutor_name FROM tutor_sessions s JOIN users st ON st.id=s.student_id JOIN users tt ON tt.id=s.tutor_id WHERE s.status IN ('requested','in_progress','awaiting_confirmation','disputed') ORDER BY s.created_at").fetchall()
     session_quality={row['id']:session_pedagogy_check(c,row['id']) for row in pending_sessions}
+    session_reports={r['session_id']:r for r in c.execute("SELECT * FROM tutor_session_reports WHERE owner_status='pending'").fetchall()}
+    session_report_details={}
+    for report_sid,report_row in session_reports.items():
+        try: session_report_details[report_sid]=json.loads(report_row['details_json'])
+        except (TypeError,ValueError): session_report_details[report_sid]={}
     access_requests=c.execute("SELECT r.*,u.username,u.display_name FROM course_access_requests r JOIN users u ON u.id=r.student_id WHERE r.status='pending' ORDER BY r.created_at").fetchall()
-    return render_template('owner_commerce.html',settings={k:setting_value(k,v) for k,v in {'commercial_mode':'0','token_price_fcfa':'100','orange_money_number':'54513398','student_exchange_fee_percent':'0','tutor_exchange_fee_percent':'5','commercial_commission_percent':'0','permanent_course_publication_fee_tokens':'10','default_course_grant_count':'3','course_submission_cost':'10','tutor_session_evaluation_min_questions':'5','tutor_session_homework_min_questions':'10'}.items()},stats=stats,payments=payments,cashouts=cashouts,pending_sessions=pending_sessions,session_quality=session_quality,access_requests=access_requests)
+    return render_template('owner_commerce.html',settings={k:setting_value(k,v) for k,v in {'commercial_mode':'0','token_price_fcfa':'100','orange_money_number':'54513398','student_exchange_fee_percent':'0','tutor_exchange_fee_percent':'5','commercial_commission_percent':'0','permanent_course_publication_fee_tokens':'10','default_course_grant_count':'3','course_submission_cost':'10','tutor_session_evaluation_min_questions':'5','tutor_session_homework_min_questions':'10'}.items()},stats=stats,payments=payments,cashouts=cashouts,pending_sessions=pending_sessions,session_quality=session_quality,session_reports=session_reports,session_report_details=session_report_details,access_requests=access_requests)
 
 @app.route('/owner/commerce/suivi')
 @roles_required('owner')
@@ -5290,6 +5926,9 @@ def tutor_offers():
     c=get_db()
     if request.method=='POST':
         subject=request.form.get('subject','').strip()[:80]; title=request.form.get('title','').strip()[:120]; desc=request.form.get('description','').strip()[:1000]
+        session_mode=request.form.get('session_mode','video').strip()
+        if session_mode not in {'video','audio','private_room','video_private_room','audio_private_room'}: abort(400)
+        availability_text=request.form.get('availability_text','').strip()[:240]
         try: hours=max(1,min(12,int(request.form.get('duration_hours','3')))); price=max(1,min(100000,int(request.form.get('price_tokens','10'))))
         except ValueError: abort(400)
         profile=c.execute("SELECT status FROM tutor_profiles WHERE user_id=?",(g.user['id'],)).fetchone()
@@ -5298,7 +5937,7 @@ def tutor_offers():
             flash('Pour proposer des séances commerciales, fais valider ton profil, ton diplôme et ta CNIB par le propriétaire.','warning'); return redirect(url_for('tutor_profile'))
         if not subject or not title: flash('Le titre et la matière sont obligatoires.','danger')
         else:
-            cur=c.execute('INSERT INTO tutor_service_offers(tutor_id,subject,title,description,duration_hours,price_tokens,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',(g.user['id'],subject,title,desc,hours,price,now(),now()))
+            cur=c.execute('INSERT INTO tutor_service_offers(tutor_id,subject,title,description,duration_hours,price_tokens,session_mode,availability_text,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',(g.user['id'],subject,title,desc,hours,price,session_mode,availability_text,now(),now()))
             log_action('tutor_offer_created','tutor_offer',cur.lastrowid,title); c.commit(); flash('Offre de tutorat publiée.','success'); return redirect(url_for('tutor_offers'))
     offers=c.execute('SELECT * FROM tutor_service_offers WHERE tutor_id=? ORDER BY id DESC',(g.user['id'],)).fetchall()
     return render_template('tutor_offers.html',offers=offers)
@@ -5321,11 +5960,10 @@ def engage_tutor(offer_id):
         offer=c.execute("SELECT o.*,u.status AS tutor_status,u.role,p.status AS profile_status,d.status AS document_status FROM tutor_service_offers o JOIN users u ON u.id=o.tutor_id JOIN tutor_profiles p ON p.user_id=u.id JOIN tutor_private_documents d ON d.tutor_id=u.id WHERE o.id=? AND o.active=1",(offer_id,)).fetchone()
         if not offer or offer['role']!='teacher' or offer['tutor_status']!='approved' or offer['profile_status']!='approved' or offer['document_status']!='approved': c.rollback(); abort(404)
         if offer['tutor_id']==g.user['id']: c.rollback(); abort(400)
-        user=c.execute('SELECT token_balance FROM users WHERE id=?',(g.user['id'],)).fetchone()
-        if user['token_balance']<offer['price_tokens']:
+        debit=c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=? AND token_balance>=?',(offer['price_tokens'],g.user['id'],offer['price_tokens']))
+        if debit.rowcount!=1:
             c.rollback(); flash('Solde de jetons insuffisant. Achète des jetons dans ton portefeuille.','warning'); return redirect(url_for('wallet'))
-        c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=?',(offer['price_tokens'],g.user['id']))
-        cur=c.execute('INSERT INTO tutor_sessions(student_id,tutor_id,offer_id,subject,duration_hours,price_tokens,status,escrow_tokens,created_at) VALUES(?,?,?,?,?,? ,\'requested\',?,?)',(g.user['id'],offer['tutor_id'],offer_id,offer['subject'],offer['duration_hours'],offer['price_tokens'],offer['price_tokens'],now()))
+        cur=c.execute('INSERT INTO tutor_sessions(student_id,tutor_id,offer_id,subject,duration_hours,price_tokens,status,escrow_tokens,session_mode,created_at) VALUES(?,?,?,?,?,? ,\'requested\',?,?,?)',(g.user['id'],offer['tutor_id'],offer_id,offer['subject'],offer['duration_hours'],offer['price_tokens'],offer['price_tokens'],offer['session_mode'] or 'video',now()))
         sid=cur.lastrowid
         append_session_journal(c,sid,None,'system','Demande de séance créée',f"Sujet : {offer['subject']} ; durée prévue : {offer['duration_hours']} h ; tarif réservé : {offer['price_tokens']} jetons. Les jetons sont placés en caisse jusqu’à la confirmation conjointe.")
         c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(g.user['id'],-offer['price_tokens'],'tutor_session_escrow','tutor_session',sid,now()))
@@ -5335,6 +5973,528 @@ def engage_tutor(offer_id):
     except sqlite3.Error:
         c.rollback(); flash('La session n’a pas pu être créée.','danger')
     return redirect(url_for('tutor_sessions'))
+
+# --- Marketplace des demandes d'élèves : candidatures, choix et paiement sous séquestre ---
+TUTOR_SESSION_MODES = {
+    'video': 'Appel vidéo en direct',
+    'audio': 'Appel audio en direct',
+    'private_room': 'Salon privé avec appel audio/vidéo',
+    'video_private_room': 'Appel vidéo + salon privé',
+    'audio_private_room': 'Appel audio + salon privé',
+}
+
+def _tutor_mode_matches(desired, offered):
+    if desired in ('', 'any', None): return True
+    if desired == 'video': return offered in ('video','video_private_room')
+    if desired == 'audio': return offered in ('audio','audio_private_room')
+    if desired == 'private_room': return offered in ('private_room','video_private_room','audio_private_room')
+    return desired == offered
+
+def _tutor_is_commercially_verified(c, tutor_id):
+    return bool(c.execute("""SELECT 1 FROM users u JOIN tutor_profiles p ON p.user_id=u.id
+        JOIN tutor_private_documents d ON d.tutor_id=u.id
+        WHERE u.id=? AND u.role='teacher' AND u.status='approved'
+        AND p.status='approved' AND d.status='approved'""", (tutor_id,)).fetchone())
+
+def _month_offset(iso_date, months=1):
+    import calendar
+    base=datetime.fromisoformat(str(iso_date)[:10]).date()
+    total=base.year*12+(base.month-1)+int(months)
+    year=total//12; month=total%12+1
+    day=min(base.day,calendar.monthrange(year,month)[1])
+    return f'{year:04d}-{month:02d}-{day:02d}'
+
+
+def _subscription_is_verified_tutor(c, tutor_id):
+    return _tutor_is_commercially_verified(c,tutor_id)
+
+
+@app.route('/tutor-subscriptions', methods=['GET','POST'])
+@roles_required('learner','teacher')
+@commerce_required
+def tutor_subscriptions():
+    c=get_db(); role=g.user['role']
+    if request.method=='POST':
+        if role!='learner': abort(403)
+        title=request.form.get('title','').strip()[:140]; subject=request.form.get('subject','').strip()[:80]; level=request.form.get('level','').strip()[:80]
+        goals=request.form.get('goals','').strip()[:3000]; mode=request.form.get('desired_mode','video').strip(); days=request.form.get('preferred_days','').strip()[:240]
+        preferred_time=request.form.get('preferred_time','').strip()[:240]; timezone_name=request.form.get('timezone','Africa/Ouagadougou').strip()[:80] or 'Africa/Ouagadougou'
+        start_date=request.form.get('start_date','').strip(); additional=request.form.get('additional_requirements','').strip()[:2000]
+        try:
+            sessions_per_week=max(1,min(14,int(request.form.get('sessions_per_week','2'))))
+            hours=max(1,min(8,int(request.form.get('hours_per_session','1'))))
+            duration_months=max(1,min(12,int(request.form.get('duration_months','1'))))
+            budget=max(1,min(1000000,int(request.form.get('max_monthly_budget_tokens','100'))))
+            parsed_start=datetime.fromisoformat(start_date).date()
+        except (ValueError,TypeError): abort(400)
+        if mode not in {'any','video','audio','private_room','video_private_room','audio_private_room'}: abort(400)
+        if not title or len(subject)<2 or len(goals)<20:
+            flash('Renseigne le titre, la matière et des objectifs détaillés (20 caractères minimum).','danger'); return redirect(url_for('tutor_subscriptions'))
+        current_date=datetime.now(timezone.utc).date()
+        if parsed_start < current_date or (parsed_start-current_date).days>365:
+            flash('La date de début doit se trouver entre aujourd’hui et les 12 prochains mois.','danger'); return redirect(url_for('tutor_subscriptions'))
+        existing=c.execute("SELECT COUNT(*) FROM tutor_subscription_requests WHERE student_id=? AND status IN ('open','negotiating')",(g.user['id'],)).fetchone()[0]
+        if existing>=5:
+            flash('Tu as déjà cinq propositions de programme ouvertes. Traite-en une avant d’en publier une autre.','warning'); return redirect(url_for('tutor_subscriptions'))
+        cur=c.execute('''INSERT INTO tutor_subscription_requests(student_id,title,subject,level,goals,sessions_per_week,hours_per_session,desired_mode,preferred_days,preferred_time,timezone,start_date,duration_months,max_monthly_budget_tokens,additional_requirements,status,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?,?)''',(g.user['id'],title,subject,level,goals,sessions_per_week,hours,mode,days,preferred_time,timezone_name,start_date,duration_months,budget,additional,now(),now()))
+        rid=cur.lastrowid
+        tutors=c.execute("SELECT u.id FROM users u JOIN tutor_profiles p ON p.user_id=u.id JOIN tutor_private_documents d ON d.tutor_id=u.id WHERE u.role='teacher' AND u.status='approved' AND p.status='approved' AND d.status='approved' ORDER BY p.updated_at DESC LIMIT 100").fetchall()
+        for tutor in tutors:
+            create_notification(c,tutor['id'],'tutor_subscription_request','Nouveau programme mensuel à négocier',f'{g.user["display_name"]} cherche un programme {subject}, {sessions_per_week} séance(s) par semaine. Budget indicatif : {budget} jetons par mois.',url_for('tutor_subscriptions')+f'#request-{rid}',f'tutor-subscription-request:{rid}:{tutor["id"]}')
+        create_notification(c,g.user['id'],'bot_action','Bot Campus : programme publié','Ta proposition de tutorat mensuel est publiée. Les tuteurs peuvent répondre avec une proposition ajustée ; rien ne sera débité avant ton choix.',url_for('tutor_subscriptions')+f'#request-{rid}',f'tutor-subscription-posted:{rid}')
+        log_action('tutor_subscription_request_created','tutor_subscription_request',rid,f'subject={subject}; sessions_per_week={sessions_per_week}; duration_months={duration_months}')
+        c.commit(); flash('Proposition de programme mensuel publiée. Aucun jeton n’a été débité ; tu choisis la proposition avant tout paiement.','success'); return redirect(url_for('tutor_subscriptions')+f'#request-{rid}')
+
+    # Mark expired monthly cycles for explicit student renewal; nothing auto-charges the wallet.
+    today=datetime.now(timezone.utc).date().isoformat()
+    due=c.execute("SELECT id,student_id,tutor_id FROM tutor_monthly_subscriptions WHERE status='active' AND period_end<=?",(today,)).fetchall()
+    for sub in due:
+        c.execute("UPDATE tutor_monthly_subscriptions SET status='renewal_due',updated_at=? WHERE id=? AND status='active'",(now(),sub['id']))
+        create_notification(c,sub['student_id'],'tutor_subscription_renewal_due','Renouvellement du tutorat à confirmer','Ton mois de tutorat est terminé. Vérifie le bilan puis renouvelle ou termine le programme.',url_for('tutor_subscriptions')+f'#subscription-{sub["id"]}',f'tutor-subscription-renew:{sub["id"]}:student')
+        create_notification(c,sub['tutor_id'],'tutor_subscription_renewal_due','Mois de tutorat terminé','Le cycle mensuel est arrivé à échéance. L’élève doit confirmer la suite du programme.',url_for('tutor_subscriptions')+f'#subscription-{sub["id"]}',f'tutor-subscription-renew:{sub["id"]}:tutor')
+    c.commit()
+    own_requests=[]; open_requests=[]; my_applications=[]; contracts=[]
+    verified=_subscription_is_verified_tutor(c,g.user['id']) if role=='teacher' else False
+    if role=='learner':
+        own_requests=[dict(r) for r in c.execute("SELECT * FROM tutor_subscription_requests WHERE student_id=? ORDER BY id DESC LIMIT 50",(g.user['id'],)).fetchall()]
+        for item in own_requests:
+            applications=[]
+            for app_row in c.execute("SELECT a.*,u.display_name AS tutor_name,p.headline,COALESCE(rt.avg_rating,0) AS avg_rating,COALESCE(rt.rating_count,0) AS rating_count FROM tutor_subscription_applications a JOIN users u ON u.id=a.tutor_id LEFT JOIN tutor_profiles p ON p.user_id=u.id LEFT JOIN (SELECT tutor_id,AVG(rating) AS avg_rating,COUNT(*) AS rating_count FROM tutor_ratings GROUP BY tutor_id) rt ON rt.tutor_id=a.tutor_id WHERE a.request_id=? ORDER BY CASE a.status WHEN 'pending' THEN 0 WHEN 'selected' THEN 1 ELSE 2 END,a.created_at DESC",(item['id'],)).fetchall():
+                app_data=dict(app_row)
+                app_data['history']=c.execute("SELECT h.*,u.display_name AS author_name FROM tutor_subscription_negotiation_history h JOIN users u ON u.id=h.author_id WHERE h.application_id=? ORDER BY h.id",(app_data['id'],)).fetchall()
+                applications.append(app_data)
+            item['applications']=applications
+        contracts=c.execute("SELECT s.*,u.display_name AS tutor_name FROM tutor_monthly_subscriptions s JOIN users u ON u.id=s.tutor_id WHERE s.student_id=? ORDER BY s.id DESC LIMIT 50",(g.user['id'],)).fetchall()
+    else:
+        if verified:
+            open_requests=c.execute("SELECT r.*,u.display_name AS student_name, EXISTS(SELECT 1 FROM tutor_subscription_applications a WHERE a.request_id=r.id AND a.tutor_id=?) AS already_applied FROM tutor_subscription_requests r JOIN users u ON u.id=r.student_id WHERE r.status IN ('open','negotiating') AND r.student_id<>? ORDER BY r.created_at DESC LIMIT 100",(g.user['id'],g.user['id'])).fetchall()
+        applications=[]
+        for app_row in c.execute("SELECT a.*,r.title AS request_title,r.subject,r.student_id,r.status AS request_status,r.max_monthly_budget_tokens,u.display_name AS student_name FROM tutor_subscription_applications a JOIN tutor_subscription_requests r ON r.id=a.request_id JOIN users u ON u.id=r.student_id WHERE a.tutor_id=? ORDER BY a.id DESC LIMIT 100",(g.user['id'],)).fetchall():
+            app_data=dict(app_row)
+            app_data['history']=c.execute("SELECT h.*,u.display_name AS author_name FROM tutor_subscription_negotiation_history h JOIN users u ON u.id=h.author_id WHERE h.application_id=? ORDER BY h.id",(app_data['id'],)).fetchall()
+            applications.append(app_data)
+        my_applications=applications
+        contracts=c.execute("SELECT s.*,u.display_name AS student_name FROM tutor_monthly_subscriptions s JOIN users u ON u.id=s.student_id WHERE s.tutor_id=? ORDER BY s.id DESC LIMIT 50",(g.user['id'],)).fetchall()
+    return render_template('tutor_subscriptions.html',role=role,own_requests=own_requests,open_requests=open_requests,my_applications=my_applications,contracts=contracts,tutor_verified=verified,mode_labels=TUTOR_SESSION_MODES,token_price_fcfa=setting_int('token_price_fcfa',100),today=today)
+
+
+@app.route('/tutor-subscriptions/requests/<int:request_id>/apply', methods=['POST'])
+@roles_required('teacher')
+@commerce_required
+def tutor_subscription_apply(request_id):
+    c=get_db()
+    if not _subscription_is_verified_tutor(c,g.user['id']):
+        flash('Pour répondre, fais d’abord valider ton profil de tuteur, ton diplôme et ta CNIB.','warning'); return redirect(url_for('tutor_profile'))
+    req=c.execute("SELECT * FROM tutor_subscription_requests WHERE id=? AND status IN ('open','negotiating')",(request_id,)).fetchone()
+    if not req: abort(404)
+    if int(req['student_id'])==int(g.user['id']): abort(403)
+    message=request.form.get('message','').strip()[:1800]; days=request.form.get('preferred_days','').strip()[:240]; preferred_time=request.form.get('preferred_time','').strip()[:240]
+    timezone_name=request.form.get('timezone','Africa/Ouagadougou').strip()[:80] or 'Africa/Ouagadougou'; start_date=request.form.get('start_date',req['start_date']).strip(); mode=request.form.get('session_mode',('video' if req['desired_mode']=='any' else req['desired_mode'])).strip()
+    try:
+        sessions_per_week=max(1,min(14,int(request.form.get('sessions_per_week',str(req['sessions_per_week'])))))
+        hours=max(1,min(8,int(request.form.get('hours_per_session',str(req['hours_per_session'])))))
+        months=max(1,min(12,int(request.form.get('duration_months',str(req['duration_months'])))))
+        price=max(1,min(1000000,int(request.form.get('monthly_price_tokens','1'))))
+        parsed_start=datetime.fromisoformat(start_date).date()
+    except (ValueError,TypeError): abort(400)
+    if mode not in TUTOR_SESSION_MODES or len(message)<20:
+        flash('Indique un format valide et explique ta proposition en 20 caractères minimum.','danger'); return redirect(url_for('tutor_subscriptions')+f'#request-{request_id}')
+    if price > int(req['max_monthly_budget_tokens']):
+        flash(f'Le tarif proposé dépasse le budget de l’élève ({req["max_monthly_budget_tokens"]} jetons/mois). Envoie une proposition compatible.','danger'); return redirect(url_for('tutor_subscriptions')+f'#request-{request_id}')
+    if parsed_start < datetime.now(timezone.utc).date() or (parsed_start-datetime.now(timezone.utc).date()).days>365:
+        flash('La date proposée doit se trouver entre aujourd’hui et les 12 prochains mois.','danger'); return redirect(url_for('tutor_subscriptions')+f'#request-{request_id}')
+    try:
+        c.execute("INSERT INTO tutor_subscription_applications(request_id,tutor_id,message,sessions_per_week,hours_per_session,session_mode,preferred_days,preferred_time,timezone,start_date,duration_months,monthly_price_tokens,status,last_proposer_role,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending','teacher',?,?) ON CONFLICT(request_id,tutor_id) DO UPDATE SET message=excluded.message,sessions_per_week=excluded.sessions_per_week,hours_per_session=excluded.hours_per_session,session_mode=excluded.session_mode,preferred_days=excluded.preferred_days,preferred_time=excluded.preferred_time,timezone=excluded.timezone,start_date=excluded.start_date,duration_months=excluded.duration_months,monthly_price_tokens=excluded.monthly_price_tokens,status='pending',last_proposer_role='teacher',updated_at=excluded.updated_at",
+          (request_id,g.user['id'],message,sessions_per_week,hours,mode,days,preferred_time,timezone_name,start_date,months,price,now(),now()))
+    except sqlite3.Error:
+        c.rollback(); flash('Impossible d’enregistrer la négociation. Réessaie.','danger'); return redirect(url_for('tutor_subscriptions')+f'#request-{request_id}')
+    application=c.execute("SELECT id FROM tutor_subscription_applications WHERE request_id=? AND tutor_id=?",(request_id,g.user['id'])).fetchone(); app_id=application['id']
+    terms_json=json.dumps({'sessions_per_week':sessions_per_week,'hours_per_session':hours,'session_mode':mode,'preferred_days':days,'preferred_time':preferred_time,'timezone':timezone_name,'start_date':start_date,'duration_months':months,'monthly_price_tokens':price},ensure_ascii=False)
+    c.execute('INSERT INTO tutor_subscription_negotiation_history(application_id,author_id,author_role,message,terms_json,created_at) VALUES(?,?,?,?,?,?)',(app_id,g.user['id'],'teacher',message,terms_json,now()))
+    c.execute("UPDATE tutor_subscription_requests SET status='negotiating',updated_at=? WHERE id=? AND status IN ('open','negotiating')",(now(),request_id))
+    create_notification(c,req['student_id'],'tutor_subscription_application','Nouvelle proposition pour ton abonnement',f'{g.user["display_name"]} propose {price} jetons par mois, {sessions_per_week} séance(s)/semaine pendant {months} mois. Compare les paramètres et accepte ou poursuis la négociation.',url_for('tutor_subscriptions')+f'#request-{request_id}',f'tutor-subscription-app:{app_id}')
+    log_action('tutor_subscription_application_created','tutor_subscription_application',app_id,f'request={request_id}; price={price}; sessions_per_week={sessions_per_week}')
+    c.commit(); flash('Proposition mensuelle envoyée. L’élève peut l’accepter ou poursuivre la négociation.','success'); return redirect(url_for('tutor_subscriptions')+f'#request-{request_id}')
+
+
+@app.route('/tutor-subscriptions/applications/<int:application_id>/counter', methods=['POST'])
+@roles_required('learner')
+@commerce_required
+def tutor_subscription_counter(application_id):
+    c=get_db()
+    approw=c.execute("SELECT a.*,r.student_id,r.status AS request_status,r.max_monthly_budget_tokens FROM tutor_subscription_applications a JOIN tutor_subscription_requests r ON r.id=a.request_id WHERE a.id=?",(application_id,)).fetchone()
+    if not approw or int(approw['student_id'])!=int(g.user['id']): abort(404)
+    if approw['request_status'] not in ('open','negotiating') or approw['status']!='pending' or approw['last_proposer_role']!='teacher':
+        flash('Tu peux répondre lorsque le tuteur a envoyé sa dernière proposition.','warning'); return redirect(url_for('tutor_subscriptions')+f'#request-{approw["request_id"]}')
+    message=request.form.get('message','').strip()[:1800]
+    days=request.form.get('preferred_days','').strip()[:240]; preferred_time=request.form.get('preferred_time','').strip()[:240]
+    timezone_name=request.form.get('timezone','Africa/Ouagadougou').strip()[:80] or 'Africa/Ouagadougou'; mode=request.form.get('session_mode','video').strip(); start_date=request.form.get('start_date','').strip()
+    try:
+        sessions_per_week=max(1,min(14,int(request.form.get('sessions_per_week','2')))); hours=max(1,min(8,int(request.form.get('hours_per_session','1')))); months=max(1,min(12,int(request.form.get('duration_months','1')))); price=max(1,min(1000000,int(request.form.get('monthly_price_tokens','1')))); parsed_start=datetime.fromisoformat(start_date).date()
+    except (ValueError,TypeError): abort(400)
+    if len(message)<10 or mode not in TUTOR_SESSION_MODES or price>int(approw['max_monthly_budget_tokens']):
+        flash('Vérifie le message, le format et le budget maximal.','danger'); return redirect(url_for('tutor_subscriptions')+f'#request-{approw["request_id"]}')
+    today=datetime.now(timezone.utc).date()
+    if parsed_start<today or (parsed_start-today).days>365:
+        flash('La date de début doit être entre aujourd’hui et les 12 prochains mois.','danger'); return redirect(url_for('tutor_subscriptions')+f'#request-{approw["request_id"]}')
+    terms={'sessions_per_week':sessions_per_week,'hours_per_session':hours,'session_mode':mode,'preferred_days':days,'preferred_time':preferred_time,'timezone':timezone_name,'start_date':start_date,'duration_months':months,'monthly_price_tokens':price}
+    try:
+        c.execute("UPDATE tutor_subscription_applications SET message=?,sessions_per_week=?,hours_per_session=?,session_mode=?,preferred_days=?,preferred_time=?,timezone=?,start_date=?,duration_months=?,monthly_price_tokens=?,last_proposer_role='learner',updated_at=? WHERE id=? AND last_proposer_role='teacher'",(message,sessions_per_week,hours,mode,days,preferred_time,timezone_name,start_date,months,price,now(),application_id))
+        c.execute('INSERT INTO tutor_subscription_negotiation_history(application_id,author_id,author_role,message,terms_json,created_at) VALUES(?,?,?,?,?,?)',(application_id,g.user['id'],'learner',message,json.dumps(terms,ensure_ascii=False),now()))
+        c.execute("UPDATE tutor_subscription_requests SET status='negotiating',updated_at=? WHERE id=?",(now(),approw['request_id']))
+        create_notification(c,approw['tutor_id'],'tutor_subscription_counter','Contre-proposition de l’élève',f'L’élève a proposé {price} jetons/mois, {sessions_per_week} séance(s) par semaine. Tu peux accepter ses paramètres ou envoyer une nouvelle proposition.',url_for('tutor_subscriptions')+f'#application-{application_id}',f'tutor-subscription-counter:{application_id}:{now()}')
+        c.commit(); flash('Contre-proposition envoyée. Le tuteur doit répondre avant que tu puisses l’accepter.','success')
+    except sqlite3.Error:
+        c.rollback(); flash('Impossible d’envoyer la contre-proposition.','danger')
+    return redirect(url_for('tutor_subscriptions')+f'#request-{approw["request_id"]}')
+
+
+@app.route('/tutor-subscriptions/applications/<int:application_id>/accept-counter', methods=['POST'])
+@roles_required('teacher')
+@commerce_required
+def tutor_subscription_accept_counter(application_id):
+    c=get_db()
+    approw=c.execute("SELECT a.*,r.student_id,r.status AS request_status FROM tutor_subscription_applications a JOIN tutor_subscription_requests r ON r.id=a.request_id WHERE a.id=? AND a.tutor_id=?",(application_id,g.user['id'])).fetchone()
+    if not approw: abort(404)
+    if approw['request_status'] not in ('open','negotiating') or approw['status']!='pending' or approw['last_proposer_role']!='learner':
+        flash('Il n’y a pas de contre-proposition élève à accepter.','warning'); return redirect(url_for('tutor_subscriptions')+f'#application-{application_id}')
+    message='Le tuteur accepte les paramètres proposés par l’élève. L’élève peut maintenant accepter le programme.'
+    terms={k:approw[k] for k in ('sessions_per_week','hours_per_session','session_mode','preferred_days','preferred_time','timezone','start_date','duration_months','monthly_price_tokens')}
+    c.execute("UPDATE tutor_subscription_applications SET last_proposer_role='teacher',message=?,updated_at=? WHERE id=? AND last_proposer_role='learner'",(message,now(),application_id))
+    c.execute('INSERT INTO tutor_subscription_negotiation_history(application_id,author_id,author_role,message,terms_json,created_at) VALUES(?,?,?,?,?,?)',(application_id,g.user['id'],'teacher',message,json.dumps(terms,ensure_ascii=False),now()))
+    create_notification(c,approw['student_id'],'tutor_subscription_counter_accepted','Le tuteur accepte ta contre-proposition','Le tuteur accepte tes derniers paramètres. Tu peux désormais accepter le programme ou continuer à négocier.',url_for('tutor_subscriptions')+f'#request-{approw["request_id"]}',f'tutor-subscription-counter-accepted:{application_id}:{now()}')
+    c.commit(); flash('Contre-proposition acceptée par le tuteur. L’élève peut maintenant démarrer le programme.','success')
+    return redirect(url_for('tutor_subscriptions')+f'#application-{application_id}')
+
+
+@app.route('/tutor-subscriptions/requests/<int:request_id>/cancel', methods=['POST'])
+@roles_required('learner')
+@commerce_required
+def tutor_subscription_request_cancel(request_id):
+    c=get_db(); req=c.execute("SELECT * FROM tutor_subscription_requests WHERE id=? AND student_id=? AND status IN ('open','negotiating')",(request_id,g.user['id'])).fetchone()
+    if not req: abort(404)
+    c.execute("UPDATE tutor_subscription_requests SET status='cancelled',updated_at=? WHERE id=?",(now(),request_id))
+    c.execute("UPDATE tutor_subscription_applications SET status='withdrawn',updated_at=? WHERE request_id=? AND status='pending'",(now(),request_id))
+    c.commit(); flash('Annonce annulée. Aucune somme n’a été débitée, car aucun programme n’avait été accepté.','info')
+    return redirect(url_for('tutor_subscriptions')+f'#request-{request_id}')
+
+
+@app.route('/tutor-subscriptions/applications/<int:application_id>/choose', methods=['POST'])
+@roles_required('learner')
+@commerce_required
+def tutor_subscription_choose(application_id):
+    c=get_db()
+    try:
+        c.execute('BEGIN IMMEDIATE')
+        approw=c.execute("SELECT a.*,r.student_id,r.id AS request_id,r.subject,r.level,r.goals,r.status AS request_status,u.status AS tutor_account_status FROM tutor_subscription_applications a JOIN tutor_subscription_requests r ON r.id=a.request_id JOIN users u ON u.id=a.tutor_id WHERE a.id=?",(application_id,)).fetchone()
+        if not approw or int(approw['student_id'])!=int(g.user['id']): c.rollback(); abort(404)
+        if approw['request_status'] not in ('open','negotiating') or approw['status']!='pending' or approw['last_proposer_role']!='teacher': c.rollback(); flash('Le tuteur doit encore répondre à ta dernière contre-proposition avant que tu puisses accepter.','warning'); return redirect(url_for('tutor_subscriptions'))
+        start_date=approw['start_date']; period_end=_month_offset(start_date,1); term_end=_month_offset(start_date,int(approw['duration_months'])); price=int(approw['monthly_price_tokens'])
+        budget=c.execute('SELECT max_monthly_budget_tokens FROM tutor_subscription_requests WHERE id=?',(approw['request_id'],)).fetchone()['max_monthly_budget_tokens']
+        if price>int(budget): c.rollback(); flash('La proposition dépasse le budget maximal défini dans ton annonce.','danger'); return redirect(url_for('tutor_subscriptions'))
+        balance=c.execute('SELECT token_balance FROM users WHERE id=?',(g.user['id'],)).fetchone()['token_balance']
+        if int(balance)<price: c.rollback(); flash(f'Le premier mois coûte {price} jetons. Recharge ton portefeuille avant d’accepter.','warning'); return redirect(url_for('wallet'))
+        debit=c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=? AND token_balance>=?',(price,g.user['id'],price))
+        if debit.rowcount!=1: c.rollback(); flash('Le solde vient de changer. Recharge la page puis réessaie.','warning'); return redirect(url_for('wallet'))
+        c.execute("INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)",(g.user['id'],-price,'tutor_monthly_subscription_escrow','tutor_subscription_request',approw['request_id'],now()))
+        cur=c.execute("INSERT INTO tutor_monthly_subscriptions(request_id,application_id,student_id,tutor_id,subject,level,goals,sessions_per_week,hours_per_session,session_mode,preferred_days,preferred_time,timezone,start_date,duration_months,monthly_price_tokens,monthly_escrow_tokens,period_start,period_end,term_end_date,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'active',?,?)",(approw['request_id'],application_id,g.user['id'],approw['tutor_id'],approw['subject'],approw['level'],approw['goals'],approw['sessions_per_week'],approw['hours_per_session'],approw['session_mode'],approw['preferred_days'],approw['preferred_time'],approw['timezone'],start_date,approw['duration_months'],price,price,start_date,period_end,term_end,now(),now()))
+        sub_id=cur.lastrowid
+        c.execute("UPDATE tutor_subscription_requests SET status='accepted',selected_application_id=?,subscription_id=?,updated_at=? WHERE id=?",(application_id,sub_id,now(),approw['request_id']))
+        c.execute("UPDATE tutor_subscription_applications SET status=CASE WHEN id=? THEN 'selected' ELSE 'rejected' END,updated_at=? WHERE request_id=?",(application_id,now(),approw['request_id']))
+        accepted_terms={k:approw[k] for k in ('sessions_per_week','hours_per_session','session_mode','preferred_days','preferred_time','timezone','start_date','duration_months','monthly_price_tokens')}
+        c.execute('INSERT INTO tutor_subscription_negotiation_history(application_id,author_id,author_role,message,terms_json,created_at) VALUES(?,?,?,?,?,?)',(application_id,g.user['id'],'learner','L’élève accepte cette proposition ; le programme mensuel est activé et le premier mois mis en caisse.',json.dumps(accepted_terms,ensure_ascii=False),now()))
+        create_notification(c,approw['tutor_id'],'tutor_subscription_started','Programme mensuel accepté',f'L’élève a accepté ta proposition de {price} jetons/mois. Le premier mois est placé en caisse. Le paiement des séances reste soumis aux confirmations et à la décision du propriétaire.',url_for('tutor_subscriptions')+f'#subscription-{sub_id}',f'tutor-subscription-started:{sub_id}:tutor')
+        create_notification(c,g.user['id'],'tutor_subscription_started','Programme mensuel activé',f'Le premier mois ({price} jetons) est réservé en caisse. Tu peux planifier les séances prévues au contrat.',url_for('tutor_subscriptions')+f'#subscription-{sub_id}',f'tutor-subscription-started:{sub_id}:student')
+        log_action('tutor_monthly_subscription_accepted','tutor_monthly_subscription',sub_id,f'request={approw["request_id"]}; tutor={approw["tutor_id"]}; monthly_tokens={price}')
+        c.commit(); flash('Programme mensuel accepté. Le premier mois est placé en caisse et les séances peuvent être planifiées.','success')
+    except sqlite3.Error:
+        c.rollback(); flash('Impossible de démarrer le programme. Vérifie le solde et réessaie.','danger')
+    return redirect(url_for('tutor_subscriptions'))
+
+
+@app.route('/tutor-subscriptions/<int:subscription_id>/sessions', methods=['POST'])
+@roles_required('learner')
+@commerce_required
+def tutor_subscription_book_session(subscription_id):
+    c=get_db()
+    try:
+        c.execute('BEGIN IMMEDIATE')
+        sub=c.execute("SELECT * FROM tutor_monthly_subscriptions WHERE id=? AND student_id=? AND status='active'",(subscription_id,g.user['id'])).fetchone()
+        if not sub: c.rollback(); abort(404)
+        scheduled_raw=request.form.get('scheduled_start_at','').strip()
+        try:
+            scheduled=datetime.fromisoformat(scheduled_raw)
+            if scheduled.tzinfo is None: scheduled=scheduled.replace(tzinfo=timezone.utc)
+            scheduled=scheduled.astimezone(timezone.utc)
+        except ValueError: c.rollback(); flash('Choisis une date et une heure valides.','danger'); return redirect(url_for('tutor_subscriptions')+f'#subscription-{subscription_id}')
+        period_start=datetime.fromisoformat(str(sub['period_start'])[:10]).date(); period_end=datetime.fromisoformat(str(sub['period_end'])[:10]).date(); term_end=datetime.fromisoformat(str(sub['term_end_date'])[:10]).date()
+        if scheduled.date()<period_start or scheduled.date()>=period_end or scheduled.date()>term_end:
+            c.rollback(); flash('La séance doit se dérouler dans la période du programme.','danger'); return redirect(url_for('tutor_subscriptions')+f'#subscription-{subscription_id}')
+        per_session=max(1,int(sub['monthly_price_tokens'])//max(1,int(sub['sessions_per_week'])*4))
+        booked=c.execute("SELECT COUNT(*) FROM tutor_sessions WHERE subscription_id=? AND scheduled_start_at>=? AND scheduled_start_at<? AND status NOT IN ('cancelled','refunded')",(subscription_id,str(sub['period_start']),str(sub['period_end']))).fetchone()[0]
+        if int(booked)>=int(sub['sessions_per_week'])*4: c.rollback(); flash('Le nombre de séances prévu pour ce mois est déjà réservé.','warning'); return redirect(url_for('tutor_subscriptions')+f'#subscription-{subscription_id}')
+        if int(sub['monthly_escrow_tokens'])<per_session: c.rollback(); flash('La caisse mensuelle ne dispose plus de suffisamment de jetons. Renouvelle ou contacte le propriétaire.','warning'); return redirect(url_for('tutor_subscriptions')+f'#subscription-{subscription_id}')
+        dec=c.execute('UPDATE tutor_monthly_subscriptions SET monthly_escrow_tokens=monthly_escrow_tokens-?,updated_at=? WHERE id=? AND monthly_escrow_tokens>=?',(per_session,now(),subscription_id,per_session))
+        if dec.rowcount!=1: c.rollback(); flash('Le solde du programme a changé. Réessaie.','warning'); return redirect(url_for('tutor_subscriptions')+f'#subscription-{subscription_id}')
+        cur=c.execute("INSERT INTO tutor_sessions(student_id,tutor_id,offer_id,subject,duration_hours,price_tokens,status,escrow_tokens,session_mode,subscription_id,scheduled_start_at,created_at) VALUES(?,?,NULL,?,?,?,'requested',?,?,?,?,?)",(sub['student_id'],sub['tutor_id'],sub['subject'],sub['hours_per_session'],per_session,per_session,sub['session_mode'],subscription_id,scheduled.isoformat(timespec='seconds'),now()))
+        sid=cur.lastrowid
+        create_notification(c,sub['tutor_id'],'tutor_subscription_session_booked','Nouvelle séance du programme mensuel',f'Une séance de {sub["subject"]} est réservée le {scheduled.isoformat(timespec="minutes")}. Accepte, prépare les trois ressources et lance-la à l’heure prévue.',url_for('tutor_sessions')+f'#session-{sid}',f'tutor-subscription-booked:{sid}')
+        create_notification(c,sub['student_id'],'tutor_subscription_session_booked','Séance réservée',f'Ta séance est réservée le {scheduled.isoformat(timespec="minutes")}. Le tuteur doit l’accepter avant de la démarrer.',url_for('tutor_sessions')+f'#session-{sid}',f'tutor-subscription-booked-student:{sid}')
+        append_session_journal(c,sid,None,'system','Séance réservée via abonnement mensuel',f'Programme #{subscription_id}; coût alloué depuis la caisse mensuelle : {per_session} jetons.')
+        log_action('tutor_subscription_session_booked','tutor_session',sid,f'subscription={subscription_id}; tokens={per_session}')
+        c.commit(); flash('Séance réservée sur le solde du programme mensuel. Le tuteur doit l’accepter.','success')
+    except sqlite3.Error:
+        c.rollback(); flash('Impossible de réserver cette séance. Réessaie.','danger')
+    return redirect(url_for('tutor_subscriptions')+f'#subscription-{subscription_id}')
+
+
+@app.route('/tutor-subscriptions/<int:subscription_id>/renew', methods=['POST'])
+@roles_required('learner')
+@commerce_required
+def tutor_subscription_renew(subscription_id):
+    c=get_db()
+    try:
+        c.execute('BEGIN IMMEDIATE')
+        sub=c.execute("SELECT * FROM tutor_monthly_subscriptions WHERE id=? AND student_id=? AND status='renewal_due'",(subscription_id,g.user['id'])).fetchone()
+        if not sub: c.rollback(); flash('Ce programme n’est pas en attente de renouvellement.','warning'); return redirect(url_for('tutor_subscriptions'))
+        period_start=str(sub['period_end'])[:10]
+        if period_start>=str(sub['term_end_date'])[:10]:
+            unused=int(sub['monthly_escrow_tokens'] or 0)
+            if unused:
+                c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(unused,g.user['id']))
+                c.execute("INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)",(g.user['id'],unused,'tutor_subscription_term_end_refund','tutor_monthly_subscription',subscription_id,now()))
+            c.execute("UPDATE tutor_monthly_subscriptions SET monthly_escrow_tokens=0,status='completed',updated_at=? WHERE id=?",(now(),subscription_id)); c.commit(); flash('La durée convenue du programme est terminée. Le solde mensuel non utilisé a été restitué.','info'); return redirect(url_for('tutor_subscriptions'))
+        balance=c.execute('SELECT token_balance FROM users WHERE id=?',(g.user['id'],)).fetchone()['token_balance']; price=int(sub['monthly_price_tokens'])
+        if int(balance)<price: c.rollback(); flash(f'Il faut {price} jetons pour réserver le mois suivant.','warning'); return redirect(url_for('wallet'))
+        unused=int(sub['monthly_escrow_tokens'] or 0)
+        if unused:
+            c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(unused,g.user['id']))
+            c.execute("INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)",(g.user['id'],unused,'tutor_subscription_unused_refund','tutor_monthly_subscription',subscription_id,now()))
+        c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=?',(price,g.user['id']))
+        c.execute("INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)",(g.user['id'],-price,'tutor_monthly_subscription_renewal','tutor_monthly_subscription',subscription_id,now()))
+        period_end=_month_offset(period_start,1)
+        c.execute("UPDATE tutor_monthly_subscriptions SET monthly_escrow_tokens=?,period_start=?,period_end=?,status='active',updated_at=? WHERE id=?",(price,period_start,period_end,now(),subscription_id))
+        for uid in (sub['student_id'],sub['tutor_id']): create_notification(c,uid,'tutor_subscription_renewed','Programme mensuel renouvelé',f'Le nouveau cycle du programme #{subscription_id} va du {period_start} au {period_end}.',url_for('tutor_subscriptions')+f'#subscription-{subscription_id}',f'tutor-subscription-renewed:{subscription_id}:{period_start}:{uid}')
+        c.commit(); flash('Programme renouvelé pour un mois. Le solde non utilisé de l’ancien cycle a été rendu à ton portefeuille.','success')
+    except sqlite3.Error:
+        c.rollback(); flash('Le renouvellement n’a pas pu être effectué.','danger')
+    return redirect(url_for('tutor_subscriptions')+f'#subscription-{subscription_id}')
+
+
+@app.route('/tutor-subscriptions/<int:subscription_id>/cancel', methods=['POST'])
+@roles_required('learner')
+@commerce_required
+def tutor_subscription_cancel(subscription_id):
+    c=get_db()
+    try:
+        c.execute('BEGIN IMMEDIATE')
+        sub=c.execute("SELECT * FROM tutor_monthly_subscriptions WHERE id=? AND student_id=? AND status IN ('active','renewal_due')",(subscription_id,g.user['id'])).fetchone()
+        if not sub: c.rollback(); abort(404)
+        open_sessions=c.execute("SELECT COUNT(*) FROM tutor_sessions WHERE subscription_id=? AND status IN ('requested','in_progress','awaiting_confirmation','disputed')",(subscription_id,)).fetchone()[0]
+        if open_sessions: c.rollback(); flash('Termine ou règle les séances en cours avant d’annuler le programme.','warning'); return redirect(url_for('tutor_subscriptions')+f'#subscription-{subscription_id}')
+        unused=int(sub['monthly_escrow_tokens'] or 0)
+        if unused:
+            c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(unused,g.user['id']))
+            c.execute("INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)",(g.user['id'],unused,'tutor_subscription_cancel_refund','tutor_monthly_subscription',subscription_id,now()))
+        c.execute("UPDATE tutor_monthly_subscriptions SET monthly_escrow_tokens=0,status='cancelled',cancelled_at=?,updated_at=? WHERE id=?",(now(),now(),subscription_id))
+        c.execute("UPDATE tutor_subscription_requests SET status='cancelled',updated_at=? WHERE id=?",(now(),sub['request_id']))
+        create_notification(c,sub['tutor_id'],'tutor_subscription_cancelled','Programme mensuel annulé',f'L’élève a annulé le programme #{subscription_id}.',url_for('tutor_subscriptions'),f'tutor-subscription-cancelled:{subscription_id}:tutor')
+        c.commit(); flash('Programme annulé. Le solde mensuel non utilisé a été restitué.','success')
+    except sqlite3.Error:
+        c.rollback(); flash('Impossible d’annuler le programme.','danger')
+    return redirect(url_for('tutor_subscriptions')+f'#subscription-{subscription_id}')
+
+
+@app.route('/api/tutor-sessions/<int:session_id>/presence', methods=['POST'])
+@roles_required('learner','teacher')
+def tutor_session_presence_api(session_id):
+    c=get_db(); row=c.execute("SELECT * FROM tutor_sessions WHERE id=? AND (student_id=? OR tutor_id=?)",(session_id,g.user['id'],g.user['id'])).fetchone()
+    if not row: abort(404)
+    row=refresh_session_lifecycle(c,session_id)
+    if not row or row['status']!='in_progress' or row['pedagogical_stage']!='live' or row['student_end_at' if int(g.user['id'])==int(row['student_id']) else 'tutor_end_at']:
+        c.commit(); return jsonify({'ok':True,'active':False})
+    data=request.get_json(silent=True) or {}
+    page=str(data.get('page',''))[:160]; visible=1 if data.get('visible') is True and page.startswith('/tutor-sessions') else 0
+    stamp=datetime.now(timezone.utc); stamp_text=stamp.isoformat(timespec='seconds')
+    prev=c.execute('SELECT * FROM tutor_session_presence WHERE session_id=? AND user_id=?',(session_id,g.user['id'])).fetchone()
+    visible_seconds=int(prev['visible_seconds'] or 0) if prev else 0; hidden_seconds=int(prev['hidden_seconds'] or 0) if prev else 0
+    count=int(prev['heartbeat_count'] or 0)+1 if prev else 1; first_seen=prev['first_seen_at'] if prev else stamp_text
+    if prev:
+        last=_utc_dt(prev['last_seen_at']); elapsed=(stamp-last).total_seconds() if last else 0
+        if 0<=elapsed<=35:
+            if int(prev['last_visible'] or 0) and str(prev['last_page'] or '').startswith('/tutor-sessions'): visible_seconds+=int(elapsed)
+            else: hidden_seconds+=int(elapsed)
+        c.execute('UPDATE tutor_session_presence SET last_seen_at=?,last_page=?,last_visible=?,heartbeat_count=?,visible_seconds=?,hidden_seconds=? WHERE session_id=? AND user_id=?',(stamp_text,page,visible,count,visible_seconds,hidden_seconds,session_id,g.user['id']))
+    else:
+        c.execute('INSERT INTO tutor_session_presence(session_id,user_id,first_seen_at,last_seen_at,last_page,last_visible,heartbeat_count,visible_seconds,hidden_seconds) VALUES(?,?,?,?,?,?,?,?,?)',(session_id,g.user['id'],first_seen,stamp_text,page,visible,count,0,0))
+    c.commit(); return jsonify({'ok':True,'active':True,'visible':bool(visible),'page':'session' if visible else 'elsewhere_or_hidden'})
+
+
+@app.route('/tutor-market/requests', methods=['GET','POST'])
+@roles_required('learner','teacher')
+@commerce_required
+def tutor_market_requests():
+    c=get_db(); role=g.user['role']
+    if request.method=='POST':
+        if role!='learner': abort(403)
+        title=request.form.get('title','').strip()[:140]
+        subject=request.form.get('subject','').strip()[:80]
+        level=request.form.get('level','').strip()[:80]
+        description=request.form.get('description','').strip()[:3000]
+        desired_mode=request.form.get('desired_mode','any').strip()
+        preferred_time=request.form.get('preferred_time','').strip()[:240]
+        try:
+            duration_hours=max(1,min(12,int(request.form.get('duration_hours','1'))))
+            budget=max(1,min(100000,int(request.form.get('max_budget_tokens','10'))))
+        except ValueError: abort(400)
+        if desired_mode not in {'any','video','audio','private_room','video_private_room','audio_private_room'}: abort(400)
+        if len(title)<4 or len(subject)<2 or len(description)<20:
+            flash('Indique un titre, une matière et une description suffisamment précise (20 caractères minimum).','danger')
+            return redirect(url_for('tutor_market_requests'))
+        open_count=c.execute("SELECT COUNT(*) FROM student_tutor_requests WHERE student_id=? AND status='open'",(g.user['id'],)).fetchone()[0]
+        if open_count>=8:
+            flash('Tu as déjà huit demandes ouvertes. Ferme une demande ancienne avant d’en publier une nouvelle.','warning')
+            return redirect(url_for('tutor_market_requests'))
+        cur=c.execute('''INSERT INTO student_tutor_requests(student_id,title,subject,level,description,desired_mode,duration_hours,max_budget_tokens,preferred_time,status,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,'open',?,?)''',(g.user['id'],title,subject,level,description,desired_mode,duration_hours,budget,preferred_time,now(),now()))
+        request_id=cur.lastrowid
+        tutors=c.execute("""SELECT u.id FROM users u JOIN tutor_profiles p ON p.user_id=u.id
+            JOIN tutor_private_documents d ON d.tutor_id=u.id WHERE u.role='teacher' AND u.status='approved'
+            AND p.status='approved' AND d.status='approved' ORDER BY p.updated_at DESC LIMIT 100""").fetchall()
+        for tutor in tutors:
+            create_notification(c,tutor['id'],'tutor_request_open','Nouvelle demande d’accompagnement',f'{g.user["display_name"]} recherche un tuteur en {subject}. Budget maximal : {budget} jetons.',url_for('tutor_market_requests'),f'tutor-request-open:{request_id}:{tutor["id"]}')
+        create_notification(c,g.user['id'],'bot_action','Bot Campus : demande publiée','Ta demande est visible par les tuteurs vérifiés. Tu pourras comparer leurs propositions avant de choisir.',url_for('tutor_market_requests'),f'tutor-request-published:{request_id}')
+        log_action('student_tutor_request_created','student_tutor_request',request_id,f'subject={subject}; desired_mode={desired_mode}; budget={budget}')
+        c.commit(); flash('Demande publiée. Les tuteurs pourront proposer un prix et un créneau.','success')
+        return redirect(url_for('tutor_market_requests')+f'#request-{request_id}')
+
+    own_requests=[]; open_requests=[]; my_applications=[]
+    tutor_verified=_tutor_is_commercially_verified(c,g.user['id']) if role=='teacher' else False
+    if role=='learner':
+        rows=c.execute('''SELECT r.*,u.display_name AS chosen_tutor_name
+            FROM student_tutor_requests r LEFT JOIN tutor_request_applications a ON a.id=r.selected_application_id
+            LEFT JOIN users u ON u.id=a.tutor_id WHERE r.student_id=? ORDER BY r.id DESC LIMIT 50''',(g.user['id'],)).fetchall()
+        for row in rows:
+            item=dict(row)
+            item['applications']=c.execute('''SELECT a.*,u.display_name AS tutor_name,p.headline,p.subjects,
+                COALESCE(rt.avg_rating,0) AS avg_rating,COALESCE(rt.rating_count,0) AS rating_count
+                FROM tutor_request_applications a JOIN users u ON u.id=a.tutor_id
+                LEFT JOIN tutor_profiles p ON p.user_id=u.id
+                LEFT JOIN (SELECT tutor_id,AVG(rating) AS avg_rating,COUNT(*) AS rating_count FROM tutor_ratings GROUP BY tutor_id) rt ON rt.tutor_id=a.tutor_id
+                WHERE a.request_id=? ORDER BY CASE a.status WHEN 'pending' THEN 0 WHEN 'selected' THEN 1 ELSE 2 END,a.created_at DESC''',(row['id'],)).fetchall()
+            own_requests.append(item)
+    else:
+        # Detailed student requests are only visible to commercially verified tutors.
+        # Unverified teacher accounts can see their own past applications but cannot
+        # browse individual student needs before their identity documents are approved.
+        if tutor_verified:
+            open_requests=c.execute('''SELECT r.*,u.display_name AS student_name, u.username AS student_username,
+                EXISTS(SELECT 1 FROM tutor_request_applications a WHERE a.request_id=r.id AND a.tutor_id=?) AS already_applied
+                FROM student_tutor_requests r JOIN users u ON u.id=r.student_id
+                WHERE r.status='open' AND r.student_id<>? ORDER BY r.created_at DESC LIMIT 100''',(g.user['id'],g.user['id'])).fetchall()
+        my_applications=c.execute('''SELECT a.*,r.title AS request_title,r.subject,r.student_id AS student_id,r.status AS request_status,r.max_budget_tokens,u.display_name AS student_name
+            FROM tutor_request_applications a JOIN student_tutor_requests r ON r.id=a.request_id JOIN users u ON u.id=r.student_id
+            WHERE a.tutor_id=? ORDER BY a.id DESC LIMIT 100''',(g.user['id'],)).fetchall()
+    return render_template('tutor_market_requests.html',role=role,own_requests=own_requests,open_requests=open_requests,
+        my_applications=my_applications,tutor_verified=tutor_verified,mode_labels=TUTOR_SESSION_MODES,token_price_fcfa=setting_int('token_price_fcfa',100))
+
+@app.route('/tutor-market/requests/<int:request_id>/apply', methods=['POST'])
+@roles_required('teacher')
+@commerce_required
+def tutor_market_apply(request_id):
+    c=get_db()
+    if not _tutor_is_commercially_verified(c,g.user['id']):
+        flash('Pour postuler, fais d’abord valider ton profil de tuteur, ton diplôme et ta CNIB.','warning')
+        return redirect(url_for('tutor_profile'))
+    req=c.execute("SELECT * FROM student_tutor_requests WHERE id=? AND status='open'",(request_id,)).fetchone()
+    if not req: abort(404)
+    if int(req['student_id'])==int(g.user['id']): abort(403)
+    message=request.form.get('message','').strip()[:1600]
+    availability=request.form.get('availability_text','').strip()[:240]
+    mode=request.form.get('session_mode','video').strip()
+    try:
+        price=max(1,min(100000,int(request.form.get('proposed_price_tokens','1'))))
+        hours=max(1,min(12,int(request.form.get('duration_hours',str(req['duration_hours'])))))
+    except ValueError: abort(400)
+    if mode not in TUTOR_SESSION_MODES or not _tutor_mode_matches(req['desired_mode'],mode):
+        flash('Le format de cette proposition ne correspond pas au besoin de l’élève.','danger')
+        return redirect(url_for('tutor_market_requests')+f'#request-{request_id}')
+    if price>int(req['max_budget_tokens']):
+        flash('Ton prix dépasse le budget maximal indiqué par l’élève.','danger')
+        return redirect(url_for('tutor_market_requests')+f'#request-{request_id}')
+    if len(message)<20:
+        flash('Présente ta méthode et ce que tu proposes en 20 caractères minimum.','danger')
+        return redirect(url_for('tutor_market_requests')+f'#request-{request_id}')
+    try:
+        cur=c.execute('''INSERT INTO tutor_request_applications(request_id,tutor_id,message,proposed_price_tokens,duration_hours,session_mode,availability_text,status,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,?,'pending',?,?)''',(request_id,g.user['id'],message,price,hours,mode,availability,now(),now()))
+    except sqlite3.IntegrityError:
+        c.rollback(); flash('Tu as déjà postulé à cette demande. Tu ne peux envoyer qu’une proposition par demande.','warning')
+        return redirect(url_for('tutor_market_requests')+f'#request-{request_id}')
+    create_notification(c,req['student_id'],'tutor_request_application','Nouvelle proposition de tutorat',f'{g.user["display_name"]} propose {price} jetons pour {hours} h en {req["subject"]}. Compare la proposition dans ton marché de tutorat.',url_for('tutor_market_requests')+f'#request-{request_id}',f'tutor-application:{cur.lastrowid}')
+    log_action('tutor_request_application_created','tutor_request_application',cur.lastrowid,f'request={request_id}; price={price}; mode={mode}')
+    c.commit(); flash('Proposition envoyée à l’élève.','success')
+    return redirect(url_for('tutor_market_requests')+f'#request-{request_id}')
+
+@app.route('/tutor-market/applications/<int:application_id>/choose', methods=['POST'])
+@roles_required('learner')
+@commerce_required
+def tutor_market_choose_application(application_id):
+    c=get_db()
+    try:
+        c.execute('BEGIN IMMEDIATE')
+        approw=c.execute('''SELECT a.*,r.student_id,r.title AS request_title,r.subject AS request_subject,r.status AS request_status,
+            r.desired_mode,r.max_budget_tokens,r.id AS request_id,u.status AS tutor_status,u.role AS tutor_role
+            FROM tutor_request_applications a JOIN student_tutor_requests r ON r.id=a.request_id
+            JOIN users u ON u.id=a.tutor_id WHERE a.id=?''',(application_id,)).fetchone()
+        if not approw or int(approw['student_id'])!=int(g.user['id']):
+            c.rollback(); abort(404)
+        if approw['request_status']!='open' or approw['status']!='pending':
+            c.rollback(); flash('Cette demande ou cette proposition a déjà été traitée.','warning')
+            return redirect(url_for('tutor_market_requests')+f'#request-{approw["request_id"]}')
+        if approw['tutor_status']!='approved' or approw['tutor_role']!='teacher' or not _tutor_is_commercially_verified(c,approw['tutor_id']):
+            c.rollback(); flash('Ce profil tuteur n’est plus validé. Choisis une autre proposition.','warning')
+            return redirect(url_for('tutor_market_requests')+f'#request-{approw["request_id"]}')
+        if int(approw['proposed_price_tokens'])>int(approw['max_budget_tokens']) or not _tutor_mode_matches(approw['desired_mode'],approw['session_mode']):
+            c.rollback(); flash('La proposition ne respecte plus les paramètres de la demande.','danger')
+            return redirect(url_for('tutor_market_requests')+f'#request-{approw["request_id"]}')
+        price=int(approw['proposed_price_tokens'])
+        # Claim the request in the same transaction before reserving funds, so two
+        # near-simultaneous clicks cannot create two paid sessions for one request.
+        claimed=c.execute("UPDATE student_tutor_requests SET status='selected',selected_application_id=?,updated_at=? WHERE id=? AND status='open'",(application_id,now(),approw['request_id']))
+        if claimed.rowcount!=1:
+            c.rollback(); flash('Une autre action vient de traiter cette demande. Recharge la page pour voir son état.','warning')
+            return redirect(url_for('tutor_market_requests')+f'#request-{approw["request_id"]}')
+        updated=c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=? AND token_balance>=?',(price,g.user['id'],price))
+        if updated.rowcount!=1:
+            c.rollback(); flash('Solde insuffisant. Ajoute des jetons à ton portefeuille avant de choisir cette proposition.','warning')
+            return redirect(url_for('wallet'))
+        cur=c.execute('''INSERT INTO tutor_sessions(student_id,tutor_id,offer_id,subject,duration_hours,price_tokens,status,escrow_tokens,session_mode,student_request_id,application_id,created_at)
+            VALUES(?,?,NULL,?,?,?,'requested',?,?,?,?,?)''',(g.user['id'],approw['tutor_id'],approw['request_subject'],approw['duration_hours'],price,price,approw['session_mode'],approw['request_id'],application_id,now()))
+        sid=cur.lastrowid
+        c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(g.user['id'],-price,'tutor_session_escrow','tutor_session',sid,now()))
+        c.execute("UPDATE student_tutor_requests SET selected_session_id=?,updated_at=? WHERE id=? AND selected_application_id=? AND status='selected'",(sid,now(),approw['request_id'],application_id))
+        c.execute("UPDATE tutor_request_applications SET status='selected',updated_at=? WHERE id=? AND status='pending'",(now(),application_id))
+        append_session_journal(c,sid,None,'system','Demande de séance sélectionnée',f"L’élève a choisi une proposition dans le marché. Matière : {approw['request_subject']} ; format : {TUTOR_SESSION_MODES[approw['session_mode']]} ; durée : {approw['duration_hours']} h ; tarif placé en caisse : {price} jetons.")
+        create_notification(c,approw['tutor_id'],'tutor_session_request','Ta proposition a été choisie',f'{g.user["display_name"]} a choisi ta proposition pour {approw["request_subject"]}. Les {price} jetons sont réservés en caisse ; ouvre tes sessions pour accepter ou refuser.',url_for('tutor_sessions')+f'#session-{sid}',f'tutor-market-chosen:{sid}')
+        create_notification(c,g.user['id'],'bot_action','Bot Campus : tuteur choisi','Les jetons sont réservés. La séance sera lancée quand le tuteur l’acceptera ; un refus déclenchera le remboursement.',url_for('tutor_sessions')+f'#session-{sid}',f'tutor-market-session:{sid}')
+        log_action('student_tutor_application_selected','tutor_request_application',application_id,f'session={sid}; price={price}; request={approw["request_id"]}')
+        c.commit(); flash('Tuteur choisi. Le paiement est réservé en caisse et le tuteur doit maintenant accepter la séance.','success')
+    except sqlite3.Error:
+        c.rollback(); flash('Impossible de finaliser le choix. Vérifie ton portefeuille et réessaie.','danger')
+    return redirect(url_for('tutor_sessions'))
+
+@app.route('/tutor-market/requests/<int:request_id>/close', methods=['POST'])
+@roles_required('learner')
+@commerce_required
+def tutor_market_close_request(request_id):
+    c=get_db(); req=c.execute("SELECT * FROM student_tutor_requests WHERE id=? AND student_id=? AND status='open'",(request_id,g.user['id'])).fetchone()
+    if not req: abort(404)
+    c.execute("UPDATE student_tutor_requests SET status='closed',updated_at=? WHERE id=?",(now(),request_id))
+    c.execute("UPDATE tutor_request_applications SET status='rejected',updated_at=? WHERE request_id=? AND status='pending'",(now(),request_id))
+    c.commit(); flash('Demande fermée. Aucune nouvelle proposition ne peut être envoyée.','success')
+    return redirect(url_for('tutor_market_requests')+f'#request-{request_id}')
 
 @app.route('/tutor-sessions')
 @roles_required('learner','teacher','owner')
@@ -5347,23 +6507,31 @@ def tutor_sessions():
         rows=c.execute('SELECT s.*,st.display_name AS student_name,tt.display_name AS tutor_name FROM tutor_sessions s JOIN users st ON st.id=s.student_id JOIN users tt ON tt.id=s.tutor_id ORDER BY s.id DESC LIMIT 250').fetchall()
     else:
         rows=c.execute('SELECT s.*,st.display_name AS student_name,tt.display_name AS tutor_name FROM tutor_sessions s JOIN users st ON st.id=s.student_id JOIN users tt ON tt.id=s.tutor_id WHERE s.student_id=? OR s.tutor_id=? ORDER BY s.id DESC LIMIT 100',(g.user['id'],g.user['id'])).fetchall()
+    rows=[dict(r) for r in rows]
     journals={}; session_messages={}; pedagogy={}
     for session_row in rows:
         lesson=c.execute('SELECT * FROM tutor_session_lessons WHERE session_id=?',(session_row['id'],)).fetchone()
-        raw_assessments=c.execute('SELECT * FROM tutor_session_assessments WHERE session_id=?',(session_row['id'],)).fetchall()
+        raw_assessments=c.execute('SELECT * FROM tutor_session_assessment_items WHERE session_id=? ORDER BY kind,slot_no',(session_row['id'],)).fetchall()
         assessments={}
         for assessment in raw_assessments:
             item=dict(assessment)
             try: item['questions']=json.loads(item['questions_json'])
             except (TypeError,ValueError): item['questions']=[]
-            item['submission']=c.execute('SELECT * FROM tutor_session_assessment_submissions WHERE assessment_id=? AND student_id=?',(item['id'],session_row['student_id'])).fetchone()
+            item['submission']=c.execute('SELECT * FROM tutor_session_assessment_item_submissions WHERE item_id=? AND student_id=?',(item['id'],session_row['student_id'])).fetchone()
             if item['submission']:
                 sub=dict(item['submission'])
                 try: sub['answers']=json.loads(sub['answers_json'])
                 except (TypeError,ValueError): sub['answers']={}
                 item['submission']=sub
-            assessments[item['kind']]=item
-        pedagogy[session_row['id']]={'lesson':lesson,'assessments':assessments,'missing':session_pedagogy_check(c,session_row['id']),'session_end_timestamp':int((_utc_dt(session_row['lesson_ends_at']) or datetime.now(timezone.utc)).timestamp()) if session_row['lesson_ends_at'] else None,'resources_expire_timestamp':int((_utc_dt(session_row['student_room_expires_at']) or datetime.now(timezone.utc)).timestamp()) if session_row['student_room_expires_at'] else None}
+            item_key=f"{item['kind']}_{int(item.get('slot_no') or 1)}"
+            assessments[item_key]=item
+            # Keep a fallback alias for legacy templates while all views migrate to numbered tasks.
+            assessments.setdefault(item['kind'],item)
+        session_dict=dict(session_row)
+        planned=_utc_dt(session_dict.get('scheduled_start_at'))
+        session_dict['can_start']=bool(planned and datetime.now(timezone.utc)>=planned)
+        session_dict['scheduled_start_label']=planned.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M UTC') if planned else ''
+        pedagogy[session_row['id']]={'lesson':lesson,'assessments':assessments,'missing':session_pedagogy_check(c,session_row['id']),'session_end_timestamp':int((_utc_dt(session_row['lesson_ends_at']) or datetime.now(timezone.utc)).timestamp()) if session_row['lesson_ends_at'] else None,'resources_expire_timestamp':int((_utc_dt(session_row['student_room_expires_at']) or datetime.now(timezone.utc)).timestamp()) if session_row['student_room_expires_at'] else None,'presence':_session_presence_summary(c,session_row['id'])}
         journals[session_row['id']]=c.execute('SELECT j.*,u.display_name AS author_name,u.role AS author_role FROM tutor_session_journal j LEFT JOIN users u ON u.id=j.author_id WHERE j.session_id=? ORDER BY j.id',(session_row['id'],)).fetchall()
         session_messages[session_row['id']]=c.execute('''SELECT m.*,u.display_name AS sender_name,u.role AS sender_role,
           a.id AS attachment_id,a.original_name AS attachment_name,a.mime_type AS attachment_mime,
@@ -5372,7 +6540,8 @@ def tutor_sessions():
           FROM tutor_session_messages m JOIN users u ON u.id=m.sender_id
           LEFT JOIN tutor_session_media a ON a.message_id=m.id
           WHERE m.session_id=? ORDER BY m.id LIMIT 200''',(session_row['id'],)).fetchall()
-    return render_template('tutor_sessions.html',sessions=rows,journals=journals,session_messages=session_messages,pedagogy=pedagogy)
+    default_session_start=(datetime.now(timezone.utc)+timedelta(minutes=15)).strftime('%Y-%m-%dT%H:%M')
+    return render_template('tutor_sessions.html',sessions=rows,journals=journals,session_messages=session_messages,pedagogy=pedagogy,default_session_start=default_session_start)
 
 @app.route('/tutor-sessions/<int:session_id>/journal', methods=['POST'])
 @roles_required('learner','teacher')
@@ -5380,6 +6549,9 @@ def tutor_session_journal_add(session_id):
     c=get_db(); row=c.execute('SELECT * FROM tutor_sessions WHERE id=? AND (student_id=? OR tutor_id=?)',(session_id,g.user['id'],g.user['id'])).fetchone()
     if not row: abort(404)
     row=refresh_session_lifecycle(c,session_id); c.commit()
+    own_end_col='student_end_at' if int(g.user['id'])==int(row['student_id']) else 'tutor_end_at'
+    if row[own_end_col]:
+        flash('Tu as terminé cette séance ; le journal est désormais en lecture seule pour toi.','warning'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
     if row['status']!='in_progress' or row['pedagogical_stage']!='live':
         flash('Le journal est fermé aux modifications après la fin du créneau en direct.','warning'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
     entry_type=request.form.get('entry_type','progress')
@@ -5407,9 +6579,9 @@ def tutor_session_messages_api(session_id):
     current=datetime.now(timezone.utc); expiry=_utc_dt(row['student_room_expires_at']); due=_utc_dt(row['lesson_ends_at'])
     if g.user['role']=='owner': allowed=True
     elif g.user['id']==row['tutor_id']:
-        allowed=row['status']=='requested' or (row['status']=='in_progress' and row['pedagogical_stage']=='live' and due and current<due)
+        allowed=row['status']=='requested' or (not row['tutor_end_at'] and row['status']=='in_progress' and row['pedagogical_stage']=='live' and due and current<due)
     else:
-        allowed=row['status']=='requested' or (expiry and current<expiry and row['pedagogical_stage'] in ('live','assessment','review'))
+        allowed=row['status']=='requested' or (not row['student_end_at'] and expiry and current<expiry and row['pedagogical_stage'] in ('live','assessment','review'))
     if not allowed: return jsonify({'ok':False,'closed':True,'messages':[]}),410
     try: after=max(0,int(request.args.get('after_id','0')))
     except ValueError: after=0
@@ -5435,6 +6607,9 @@ def tutor_session_message_send(session_id):
     c=get_db(); row=c.execute('SELECT * FROM tutor_sessions WHERE id=? AND (student_id=? OR tutor_id=?)',(session_id,g.user['id'],g.user['id'])).fetchone()
     if not row: abort(404)
     row=refresh_session_lifecycle(c,session_id); c.commit()
+    own_end_col='student_end_at' if int(g.user['id'])==int(row['student_id']) else 'tutor_end_at'
+    if row[own_end_col]:
+        flash('Tu as terminé cette séance ; le salon est en lecture seule pour toi.','info'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
     if row['status']=='requested':
         conversation_open=True
     else:
@@ -5549,8 +6724,10 @@ def tutor_session_lesson_save(session_id):
     c=get_db(); row=c.execute('SELECT * FROM tutor_sessions WHERE id=? AND tutor_id=?',(session_id,g.user['id'])).fetchone()
     if not row: abort(404)
     row=refresh_session_lifecycle(c,session_id); c.commit()
-    if row['status']!='in_progress' or row['pedagogical_stage']!='live':
-        flash('Le cours de séance doit être préparé pendant le créneau réservé.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+    can_prepare_live=(row['status']=='in_progress' and row['pedagogical_stage']=='live' and not row['tutor_end_at'])
+    can_prepare_early=(row['status']=='requested' and bool(row['accepted_at']) and row['pedagogical_stage']=='preparation' and not row['tutor_end_at'])
+    if not (can_prepare_live or can_prepare_early):
+        flash('Le mini-cours peut être préparé avant le démarrage après acceptation du tuteur, ou ajusté pendant la séance. Après avoir terminé la séance, le dossier est en lecture seule.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
     title=request.form.get('title','').strip()[:180]; objectives=request.form.get('objectives','').strip()[:2000]; content=request.form.get('content','').strip()[:20000]; examples=request.form.get('examples','').strip()[:12000]
     if len(title)<4 or len(objectives)<10 or len(content)<120:
         flash('Le mini-cours doit comporter un titre, des objectifs précis et au moins 120 caractères de contenu.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
@@ -5568,10 +6745,14 @@ def tutor_session_assessment_save(session_id):
     c=get_db(); row=c.execute('SELECT * FROM tutor_sessions WHERE id=? AND tutor_id=?',(session_id,g.user['id'])).fetchone()
     if not row: abort(404)
     row=refresh_session_lifecycle(c,session_id); c.commit()
-    if row['status']!='in_progress' or row['pedagogical_stage']!='live':
-        flash('Les évaluations et devoirs doivent être prêts avant la fin du créneau en direct.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
-    kind=request.form.get('kind','');
-    if kind not in ('evaluation','homework'): abort(400)
+    can_prepare_live=(row['status']=='in_progress' and row['pedagogical_stage']=='live' and not row['tutor_end_at'])
+    can_prepare_early=(row['status']=='requested' and bool(row['accepted_at']) and row['pedagogical_stage']=='preparation' and not row['tutor_end_at'])
+    if not (can_prepare_live or can_prepare_early):
+        flash('Les évaluations et devoirs peuvent être préparés à l’avance après acceptation, puis ajustés pendant la séance. Après avoir terminé, le dossier est en lecture seule.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+    kind=request.form.get('kind','')
+    try: slot_no=int(request.form.get('slot_no','1'))
+    except ValueError: abort(400)
+    if kind not in ('evaluation','homework') or (kind=='evaluation' and slot_no not in (1,2)) or (kind=='homework' and slot_no!=1): abort(400)
     minimum=setting_int('tutor_session_evaluation_min_questions',5) if kind=='evaluation' else setting_int('tutor_session_homework_min_questions',10)
     title=request.form.get('title','').strip()[:180]; instructions=request.form.get('instructions','').strip()[:2000]
     if len(title)<4 or len(instructions)<10:
@@ -5580,11 +6761,12 @@ def tutor_session_assessment_save(session_id):
     except ValueError as exc:
         flash(str(exc),'danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
     stamp=now(); payload=json.dumps(questions,ensure_ascii=False)
-    c.execute('INSERT INTO tutor_session_assessments(session_id,kind,title,instructions,questions_json,status,created_at,updated_at) VALUES(?,?,?,?,?,\'published\',?,?) ON CONFLICT(session_id,kind) DO UPDATE SET title=excluded.title,instructions=excluded.instructions,questions_json=excluded.questions_json,status=\'published\',updated_at=excluded.updated_at',(session_id,kind,title,instructions,payload,stamp,stamp))
-    append_session_journal(c,session_id,g.user['id'],'exercise' if kind=='evaluation' else 'homework',title,f'{len(questions)} questions préparées et enregistrées. Les réponses attendues et explications sont incluses et resteront masquées à l’élève jusqu’à la fin du créneau.',instructions,'','À faire à partir de la fin de séance.')
-    create_notification(c,row['student_id'],'session_assessment_prepared','Ressource pédagogique en préparation',f'Le tuteur a préparé une ressource ({"évaluation" if kind=="evaluation" else "devoir"}) pour ta séance. Elle sera ouverte après le créneau.',url_for('tutor_sessions')+f'#session-{session_id}',f'session-assessment:{session_id}:{kind}:{int(time.time())}')
-    log_action('tutor_session_assessment_saved','tutor_session',session_id,f'kind={kind}; questions={len(questions)}'); c.commit()
-    flash(f'{"Évaluation" if kind=="evaluation" else "Devoir"} enregistré avec {len(questions)} questions. Il restera caché jusqu’à la fin du créneau.','success'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+    c.execute("INSERT INTO tutor_session_assessment_items(session_id,kind,slot_no,title,instructions,questions_json,status,created_at,updated_at) VALUES(?,?,?,?,?,?, 'published',?,?) ON CONFLICT(session_id,kind,slot_no) DO UPDATE SET title=excluded.title,instructions=excluded.instructions,questions_json=excluded.questions_json,status='published',updated_at=excluded.updated_at",(session_id,kind,slot_no,title,instructions,payload,stamp,stamp))
+    label=('évaluation '+str(slot_no)) if kind=='evaluation' else 'devoir'
+    append_session_journal(c,session_id,g.user['id'],'exercise' if kind=='evaluation' else 'homework',title,f'{len(questions)} questions préparées et enregistrées pour {label}. Les réponses attendues et explications seront cachées à l’élève jusqu’à la fin du créneau.',instructions,'','À faire à partir de la fin de séance.')
+    create_notification(c,row['student_id'],'session_assessment_prepared','Ressource pédagogique en préparation',f'Le tuteur a préparé {label} pour ta séance. Elle sera ouverte après le créneau.',url_for('tutor_sessions')+f'#session-{session_id}',f'session-assessment:{session_id}:{kind}:{slot_no}:{int(time.time())}')
+    log_action('tutor_session_assessment_saved','tutor_session',session_id,f'kind={kind}; slot={slot_no}; questions={len(questions)}'); c.commit()
+    flash(f'{label.capitalize()} enregistrée avec {len(questions)} questions. Le contenu restera caché à l’élève jusqu’à la fin du créneau.','success'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
 
 
 @app.route('/tutor-sessions/<int:session_id>/assessments/<int:assessment_id>/submit', methods=['POST'])
@@ -5596,9 +6778,9 @@ def tutor_session_assessment_submit(session_id,assessment_id):
     expiry=_utc_dt(row['student_room_expires_at'])
     if row['pedagogical_stage'] not in ('assessment','review') or not expiry or datetime.now(timezone.utc)>=expiry:
         flash('Cette évaluation n’est pas ouverte ou la période de ressources a expiré.','warning'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
-    assessment=c.execute('SELECT * FROM tutor_session_assessments WHERE id=? AND session_id=? AND status=\'published\'',(assessment_id,session_id)).fetchone()
+    assessment=c.execute('SELECT * FROM tutor_session_assessment_items WHERE id=? AND session_id=? AND status=\'published\'',(assessment_id,session_id)).fetchone()
     if not assessment: abort(404)
-    existing=c.execute('SELECT id FROM tutor_session_assessment_submissions WHERE assessment_id=? AND student_id=?',(assessment_id,g.user['id'])).fetchone()
+    existing=c.execute('SELECT id FROM tutor_session_assessment_item_submissions WHERE item_id=? AND student_id=?',(assessment_id,g.user['id'])).fetchone()
     if existing:
         flash('Tes réponses ont déjà été enregistrées ; une seconde soumission n’est pas autorisée.','info'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
     try: questions=json.loads(assessment['questions_json'])
@@ -5609,7 +6791,7 @@ def tutor_session_assessment_submit(session_id,assessment_id):
         if len(answer)<1:
             flash('Réponds à toutes les questions avant de soumettre.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
         answers[str(idx)]={'prompt':q['prompt'],'answer':answer}
-    c.execute('INSERT INTO tutor_session_assessment_submissions(assessment_id,student_id,answers_json,submitted_at) VALUES(?,?,?,?)',(assessment_id,g.user['id'],json.dumps(answers,ensure_ascii=False),now()))
+    c.execute('INSERT INTO tutor_session_assessment_item_submissions(item_id,student_id,answers_json,submitted_at) VALUES(?,?,?,?)',(assessment_id,g.user['id'],json.dumps(answers,ensure_ascii=False),now()))
     append_session_journal(c,session_id,g.user['id'],'feedback',f'Soumission : {assessment["title"]}',f'L’élève a remis la ressource pédagogique #{assessment_id} ({len(questions)} réponses). Les réponses attendues et corrections préparées sont maintenant consultables par l’élève.')
     log_action('tutor_session_assessment_submitted','tutor_session_assessment',assessment_id,f'student={g.user["id"]}; answers={len(answers)}'); c.commit()
     flash('Réponses enregistrées. La correction préparée par le tuteur est maintenant visible ci-dessous.','success'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
@@ -5624,8 +6806,360 @@ def tutor_session_status_api(session_id):
     row=refresh_session_lifecycle(c,session_id); c.commit()
     due=_utc_dt(row['lesson_ends_at']); expiry=_utc_dt(row['student_room_expires_at']); current=datetime.now(timezone.utc)
     is_tutor=g.user['id']==row['tutor_id']; is_student=g.user['id']==row['student_id']
-    room_access=(row['status']=='in_progress' and row['pedagogical_stage']=='live' and due and current<due) if is_tutor else ((row['pedagogical_stage'] in ('live','assessment','review') and expiry and current<expiry) if is_student else g.user['role']=='owner')
+    own_end=(row['tutor_end_at'] if is_tutor else row['student_end_at'] if is_student else '')
+    room_access=(not own_end and row['status']=='in_progress' and row['pedagogical_stage']=='live' and due and current<due) if is_tutor else ((not own_end and row['pedagogical_stage'] in ('live','assessment','review') and expiry and current<expiry) if is_student else g.user['role']=='owner')
     return jsonify({'ok':True,'status':row['status'],'stage':row['pedagogical_stage'],'room_access':bool(room_access),'lesson_end':row['lesson_ends_at'],'resources_expire':row['student_room_expires_at'],'missing_requirements':session_pedagogy_check(c,session_id)})
+
+
+# --- Appels audio/vidéo WebRTC : aucune piste média n'est envoyée ou stockée côté serveur. ---
+def _live_call_context(context_type, context_id, user_id, include_candidates=True):
+    """Authorize a call context and return its allowed invitees and navigation target."""
+    c = get_db()
+    context_type = str(context_type or '').strip().lower()
+    try:
+        context_id = int(context_id or 0)
+    except (TypeError, ValueError):
+        abort(400, 'Contexte d’appel invalide.')
+    me = c.execute("SELECT id,display_name,role,status FROM users WHERE id=?", (user_id,)).fetchone()
+    if not me or me['status'] != 'approved':
+        abort(403)
+    if context_type == 'community':
+        if context_id not in (0,):
+            abort(400, 'Contexte communautaire invalide.')
+        key = 'community'
+        candidates = c.execute("SELECT id,display_name,role FROM users WHERE status='approved' AND id<>? ORDER BY display_name LIMIT 200", (user_id,)).fetchall() if include_candidates else []
+        return {'type': context_type, 'id': 0, 'key': key, 'title': 'Chat général', 'candidates': candidates,
+                'notification_url': url_for('community')}
+    if context_type == 'direct':
+        target = c.execute("SELECT id,display_name,role FROM users WHERE id=? AND status='approved'", (context_id,)).fetchone()
+        if not target or context_id == user_id:
+            abort(404)
+        low, high = sorted((int(user_id), int(context_id)))
+        key = f'direct:{low}:{high}'
+        return {'type': context_type, 'id': context_id, 'key': key, 'title': f'Conversation avec {target["display_name"]}',
+                'candidates': [target], 'notification_url': url_for('direct_chat', user_id=user_id), 'target': target}
+    if context_type == 'workspace':
+        workspace = c.execute("SELECT w.*,u.display_name AS tutor_name FROM tutor_workspaces w JOIN users u ON u.id=w.tutor_id WHERE w.id=? AND w.status='active'", (context_id,)).fetchone()
+        if not workspace:
+            abort(404)
+        is_tutor = int(workspace['tutor_id']) == int(user_id)
+        member = _workspace_member(c, context_id, user_id)
+        verified = context_id in session.get('vc_workspace_verified', [])
+        if not is_tutor and (not member or member['status'] != 'active' or not verified):
+            abort(403)
+        candidates = c.execute("SELECT id,display_name,role FROM users WHERE status='approved' AND (id=? OR id IN (SELECT user_id FROM tutor_workspace_members WHERE workspace_id=? AND status='active')) ORDER BY display_name", (workspace['tutor_id'], context_id)).fetchall() if include_candidates else []
+        return {'type': context_type, 'id': context_id, 'key': f'workspace:{context_id}', 'title': workspace['name'],
+                'candidates': [r for r in candidates if int(r['id']) != int(user_id)],
+                'notification_url': url_for('workspace_detail', workspace_id=context_id)}
+    if context_type == 'tutor_session':
+        row = c.execute('SELECT * FROM tutor_sessions WHERE id=?', (context_id,)).fetchone()
+        if not row or int(user_id) not in (int(row['student_id']), int(row['tutor_id'])):
+            abort(404)
+        due = _utc_dt(row['lesson_ends_at']) if row['lesson_ends_at'] else None
+        own_end = row['student_end_at'] if int(user_id)==int(row['student_id']) else row['tutor_end_at']
+        if own_end or row['status'] != 'in_progress' or row['pedagogical_stage'] != 'live' or not due or datetime.now(timezone.utc) >= due:
+            abort(410, 'Les appels sont disponibles uniquement pendant une séance en direct.')
+        other_id = int(row['tutor_id'] if int(user_id) == int(row['student_id']) else row['student_id'])
+        other = c.execute("SELECT id,display_name,role FROM users WHERE id=? AND status='approved'", (other_id,)).fetchone() if include_candidates else None
+        return {'type': context_type, 'id': context_id, 'key': f'tutor_session:{context_id}', 'title': f'Séance : {row["subject"]}',
+                'candidates': [other] if other else [], 'notification_url': url_for('tutor_sessions') + f'#session-{context_id}',
+                'session': row}
+    abort(400, 'Type de contexte d’appel inconnu.')
+
+
+def _live_iso_seconds(raw_start, raw_end=None):
+    start = utc_datetime(raw_start)
+    if not start:
+        return 0
+    end = utc_datetime(raw_end, datetime.now(timezone.utc))
+    return max(0, int((end - start).total_seconds()))
+
+
+def _live_call_dict(c, call, viewer_id):
+    if not call:
+        return None
+    item = {key: call[key] for key in call.keys()}
+    rows = c.execute('''SELECT p.call_id,p.user_id,p.status,p.invited_at,p.responded_at,p.joined_at,p.last_seen_at,p.left_at,p.duration_seconds,
+                               u.display_name,u.role
+                        FROM live_call_participants p JOIN users u ON u.id=p.user_id
+                        WHERE p.call_id=? ORDER BY CASE WHEN p.user_id=? THEN 0 ELSE 1 END,u.display_name''',
+                     (call['id'], viewer_id)).fetchall()
+    roster = []
+    now_text = now()
+    for p in rows:
+        person = {key: p[key] for key in p.keys()}
+        if person['status'] == 'joined' and call['started_at']:
+            person['live_duration_seconds'] = _live_iso_seconds(max(str(call['started_at'] or ''), str(person['joined_at'] or '')), now_text)
+        elif person['status'] == 'joined':
+            person['live_duration_seconds'] = 0
+        else:
+            person['live_duration_seconds'] = int(person['duration_seconds'] or 0)
+        roster.append(person)
+    item['participants'] = roster
+    item['duration_seconds'] = int(call['duration_seconds'] or 0) if call['status'] == 'ended' else _live_iso_seconds(call['started_at'], now_text) if call['started_at'] else 0
+    mine = next((p for p in roster if int(p['user_id']) == int(viewer_id)), None)
+    item['my_status'] = mine['status'] if mine else None
+    return item
+
+
+def _live_call_refresh(c, call_id, touched_user_id=None):
+    """Expire unanswered invitations and disconnect participants whose browser vanished."""
+    call = c.execute('SELECT * FROM live_calls WHERE id=?', (call_id,)).fetchone()
+    if not call or call['status'] == 'ended':
+        return call
+    current = datetime.now(timezone.utc)
+    stamp = current.isoformat(timespec='seconds')
+    if call['status'] == 'ringing' and _live_iso_seconds(call['created_at'], stamp) >= 600:
+        _live_call_end(c, call_id, reason='Invitation sans réponse (10 minutes).')
+        return c.execute('SELECT * FROM live_calls WHERE id=?', (call_id,)).fetchone()
+    if call['status'] == 'active':
+        stale_cutoff = (current - timedelta(minutes=5)).isoformat(timespec='seconds')
+        stale = c.execute("SELECT * FROM live_call_participants WHERE call_id=? AND status='joined' AND user_id<>? AND (last_seen_at='' OR last_seen_at<?)",
+                          (call_id, touched_user_id or -1, stale_cutoff)).fetchall()
+        for participant in stale:
+            duration = _live_iso_seconds(max(str(call['started_at'] or ''), str(participant['joined_at'] or '')) if call['started_at'] else participant['joined_at'], stamp)
+            c.execute("UPDATE live_call_participants SET status='left',left_at=?,duration_seconds=? WHERE call_id=? AND user_id=? AND status='joined'",
+                      (stamp, duration, call_id, participant['user_id']))
+        joined = c.execute("SELECT COUNT(*) FROM live_call_participants WHERE call_id=? AND status='joined'", (call_id,)).fetchone()[0]
+        if int(joined or 0) == 0:
+            _live_call_end(c, call_id, reason='Tous les participants ont quitté l’appel.')
+    return c.execute('SELECT * FROM live_calls WHERE id=?', (call_id,)).fetchone()
+
+
+def _live_call_end(c, call_id, reason='Appel terminé.'):
+    call = c.execute('SELECT * FROM live_calls WHERE id=?', (call_id,)).fetchone()
+    if not call or call['status'] == 'ended':
+        return
+    stamp = now()
+    overall_duration = _live_iso_seconds(call['started_at'], stamp) if call['started_at'] else 0
+    rows = c.execute("SELECT * FROM live_call_participants WHERE call_id=? AND status IN ('joined','invited','postponed')", (call_id,)).fetchall()
+    for p in rows:
+        # Invited/postponed attendees remain identifiable as such in the history. Only a
+        # participant who actually joined becomes 'left'; an unanswered invite is not a leave.
+        duration = (_live_iso_seconds(max(str(call['started_at'] or ''), str(p['joined_at'] or '')), stamp)
+                    if p['status'] == 'joined' and call['started_at'] else
+                    (int(p['duration_seconds'] or 0) if p['status'] != 'joined' else 0))
+        final_status = 'left' if p['status'] == 'joined' else p['status']
+        left_at = stamp if p['status'] == 'joined' else (p['left_at'] or '')
+        c.execute("UPDATE live_call_participants SET status=?,left_at=?,duration_seconds=? WHERE call_id=? AND user_id=?", (final_status, left_at, duration, call_id, p['user_id']))
+    c.execute("UPDATE live_calls SET status='ended',ended_at=?,duration_seconds=? WHERE id=?", (stamp, overall_duration, call_id))
+    # Signalling packets contain connection metadata, not recordings. Delete them when the call is over.
+    c.execute('DELETE FROM live_call_signals WHERE call_id=?', (call_id,))
+    log_action('live_call_ended', 'live_call', call_id, f'mode={call["media_mode"]}; duration_seconds={overall_duration}; reason={reason[:160]}')
+
+
+def _live_call_context_history(c, context, viewer_id):
+    if context['type'] == 'direct':
+        rows = c.execute('''SELECT * FROM live_calls WHERE context_type='direct' AND context_key=?
+                            AND EXISTS(SELECT 1 FROM live_call_participants p WHERE p.call_id=live_calls.id AND p.user_id=?)
+                            ORDER BY id DESC LIMIT 8''', (context['key'], viewer_id)).fetchall()
+    elif context['type'] == 'community':
+        rows = c.execute('''SELECT * FROM live_calls WHERE context_type='community'
+                            AND EXISTS(SELECT 1 FROM live_call_participants p WHERE p.call_id=live_calls.id AND p.user_id=?)
+                            ORDER BY id DESC LIMIT 8''', (viewer_id,)).fetchall()
+    else:
+        rows = c.execute('''SELECT * FROM live_calls WHERE context_type=? AND context_id=?
+                            AND EXISTS(SELECT 1 FROM live_call_participants p WHERE p.call_id=live_calls.id AND p.user_id=?)
+                            ORDER BY id DESC LIMIT 8''', (context['type'], context['id'], viewer_id)).fetchall()
+    history = []
+    for row in rows:
+        item = _live_call_dict(c, row, viewer_id)
+        if item:
+            item['participants_summary'] = ', '.join(p['display_name'] for p in item['participants'])
+            history.append(item)
+    return history
+
+
+def _live_call_get_active(c, context, viewer_id):
+    if context['type'] == 'direct':
+        row = c.execute('''SELECT lc.* FROM live_calls lc JOIN live_call_participants p ON p.call_id=lc.id
+                           WHERE lc.context_type='direct' AND lc.context_key=? AND lc.status IN ('ringing','active') AND p.user_id=?
+                           ORDER BY lc.id DESC LIMIT 1''', (context['key'], viewer_id)).fetchone()
+    elif context['type'] == 'community':
+        row = c.execute('''SELECT lc.* FROM live_calls lc JOIN live_call_participants p ON p.call_id=lc.id
+                           WHERE lc.context_type='community' AND lc.status IN ('ringing','active') AND p.user_id=?
+                           ORDER BY lc.id DESC LIMIT 1''', (viewer_id,)).fetchone()
+    else:
+        row = c.execute('''SELECT lc.* FROM live_calls lc JOIN live_call_participants p ON p.call_id=lc.id
+                           WHERE lc.context_type=? AND lc.context_id=? AND lc.status IN ('ringing','active') AND p.user_id=?
+                           ORDER BY lc.id DESC LIMIT 1''', (context['type'], context['id'], viewer_id)).fetchone()
+    if row:
+        row = _live_call_refresh(c, row['id'], touched_user_id=viewer_id)
+        if row and row['status'] in ('ringing', 'active'):
+            part = c.execute('SELECT status FROM live_call_participants WHERE call_id=? AND user_id=?', (row['id'], viewer_id)).fetchone()
+            if part and part['status'] in ('invited','postponed','joined'):
+                return row
+    return None
+
+
+@app.route('/api/live-calls/context', methods=['GET', 'POST'])
+@login_required
+def live_call_context_api():
+    c = get_db()
+    data = request.get_json(silent=True) or {} if request.method == 'POST' else {}
+    context_type = data.get('context_type') if request.method == 'POST' else request.args.get('context_type')
+    context_id = data.get('context_id') if request.method == 'POST' else request.args.get('context_id', '0')
+    context = _live_call_context(context_type, context_id, g.user['id'], include_candidates=(request.method == 'POST'))
+    if request.method == 'GET':
+        active = _live_call_get_active(c, context, g.user['id'])
+        c.commit()
+        history = _live_call_context_history(c, context, g.user['id'])
+        return jsonify({'ok': True, 'call': _live_call_dict(c, active, g.user['id']) if active else None, 'history': history})
+
+    mode = str(data.get('media_mode', 'audio')).lower()
+    if mode not in ('audio','video'):
+        return jsonify({'ok': False, 'error': 'Choisis un appel audio ou vidéo.'}), 400
+    requested = data.get('invite_user_ids', [])
+    if not isinstance(requested, list):
+        return jsonify({'ok': False, 'error': 'La liste des participants est invalide.'}), 400
+    try:
+        invite_ids = sorted(set(int(x) for x in requested))
+    except (TypeError, ValueError):
+        return jsonify({'ok': False, 'error': 'Un identifiant de participant est invalide.'}), 400
+    invite_ids = [x for x in invite_ids if x != int(g.user['id'])]
+    if not invite_ids:
+        return jsonify({'ok': False, 'error': 'Choisis au moins une personne à inviter.'}), 400
+    if len(invite_ids) > 5:
+        return jsonify({'ok': False, 'error': 'Un appel peut réunir au maximum 6 personnes, toi compris.'}), 400
+    allowed = {int(r['id']) for r in context['candidates']}
+    if not set(invite_ids).issubset(allowed):
+        return jsonify({'ok': False, 'error': 'Une personne sélectionnée n’a pas accès à ce salon.'}), 403
+
+    # Avoid overlapping calls for the same users; this also keeps mesh WebRTC resources manageable.
+    all_user_ids = [int(g.user['id'])] + invite_ids
+    for uid in all_user_ids:
+        busy = c.execute('''SELECT lc.id FROM live_call_participants lp JOIN live_calls lc ON lc.id=lp.call_id
+                            WHERE lp.user_id=? AND lp.status IN ('invited','postponed','joined') AND lc.status IN ('ringing','active') LIMIT 1''', (uid,)).fetchone()
+        if busy:
+            active = c.execute('SELECT * FROM live_calls WHERE id=?', (busy['id'],)).fetchone()
+            if uid == int(g.user['id']):
+                same_context = bool(active and active['context_type'] == context['type'] and (
+                    (context['type'] == 'direct' and active['context_key'] == context['key']) or
+                    (context['type'] != 'direct' and int(active['context_id']) == int(context['id']))))
+                if same_context:
+                    return jsonify({'ok': True, 'call': _live_call_dict(c, active, g.user['id']), 'already_active': True})
+                return jsonify({'ok': False, 'error': 'Tu es déjà dans un autre appel ou tu as une invitation en attente. Termine-le avant d’en lancer un nouveau.'}), 409
+            person = c.execute('SELECT display_name FROM users WHERE id=?', (uid,)).fetchone()
+            return jsonify({'ok': False, 'error': f'{person["display_name"] if person else "Un participant"} participe déjà à un appel ou a une invitation en attente.'}), 409
+
+    stamp = now()
+    cur = c.execute('''INSERT INTO live_calls(context_type,context_id,context_key,initiator_id,media_mode,status,created_at,started_at,ended_at,duration_seconds)
+                        VALUES(?,?,?,?,?,'ringing',?,'','',0)''',
+                    (context['type'], context['id'], context['key'], g.user['id'], mode, stamp))
+    call_id = cur.lastrowid
+    if context['type'] in ('community','workspace','tutor_session'):
+        c.execute('UPDATE live_calls SET context_key=? WHERE id=?', (f'{context["type"]}:{context["id"]}:call:{call_id}', call_id))
+    c.execute('''INSERT INTO live_call_participants(call_id,user_id,status,invited_at,responded_at,joined_at,last_seen_at,left_at,duration_seconds)
+                 VALUES(?,?,'joined',?,?,? ,?,'',0)''', (call_id, g.user['id'], stamp, stamp, stamp, stamp))
+    for uid in invite_ids:
+        c.execute("INSERT INTO live_call_participants(call_id,user_id,status,invited_at,responded_at,joined_at,last_seen_at,left_at,duration_seconds) VALUES(?,?,'invited',?,'','','','',0)", (call_id, uid, stamp))
+        create_notification(c, uid, 'live_call_invite', 'Appel audio/vidéo entrant',
+                            f'{g.user["display_name"]} t’invite à un appel {"vidéo" if mode == "video" else "audio"}. Choisis de participer ou de remettre à plus tard.',
+                            context['notification_url'], f'live-call:{call_id}:{uid}')
+    log_action('live_call_created', 'live_call', call_id, f'context={context["type"]}; mode={mode}; invitations={len(invite_ids)}')
+    c.commit()
+    call = c.execute('SELECT * FROM live_calls WHERE id=?', (call_id,)).fetchone()
+    return jsonify({'ok': True, 'call': _live_call_dict(c, call, g.user['id']), 'already_active': False}), 201
+
+
+@app.route('/api/live-calls/<int:call_id>/respond', methods=['POST'])
+@login_required
+def live_call_respond_api(call_id):
+    c = get_db(); data = request.get_json(silent=True) or {}; action = str(data.get('action','')).lower()
+    if action not in ('join','later'):
+        return jsonify({'ok': False, 'error': 'Choix de réponse invalide.'}), 400
+    call = c.execute('SELECT * FROM live_calls WHERE id=?', (call_id,)).fetchone()
+    participant = c.execute('SELECT * FROM live_call_participants WHERE call_id=? AND user_id=?', (call_id, g.user['id'])).fetchone()
+    if not call or not participant: abort(404)
+    call = _live_call_refresh(c, call_id, touched_user_id=g.user['id'])
+    if not call or call['status'] not in ('ringing','active'):
+        c.commit(); return jsonify({'ok': False, 'error': 'Cet appel est déjà terminé.'}), 410
+    if participant['status'] not in ('invited','postponed','joined'):
+        return jsonify({'ok': False, 'error': 'Cette invitation n’est plus disponible.'}), 403
+    stamp = now()
+    if action == 'later':
+        if participant['status'] != 'joined':
+            c.execute("UPDATE live_call_participants SET status='postponed',responded_at=?,last_seen_at=? WHERE call_id=? AND user_id=?", (stamp, stamp, call_id, g.user['id']))
+        c.commit()
+        return jsonify({'ok': True, 'action': 'later', 'call': _live_call_dict(c, c.execute('SELECT * FROM live_calls WHERE id=?',(call_id,)).fetchone(), g.user['id'])})
+    if participant['status'] != 'joined':
+        c.execute("UPDATE live_call_participants SET status='joined',responded_at=?,joined_at=?,last_seen_at=?,left_at='',duration_seconds=0 WHERE call_id=? AND user_id=?", (stamp, stamp, stamp, call_id, g.user['id']))
+    joined_count = c.execute("SELECT COUNT(*) FROM live_call_participants WHERE call_id=? AND status='joined'", (call_id,)).fetchone()[0]
+    if int(joined_count or 0) >= 2:
+        c.execute("UPDATE live_calls SET status='active',started_at=CASE WHEN started_at='' THEN ? ELSE started_at END WHERE id=?", (stamp, call_id))
+    c.commit()
+    return jsonify({'ok': True, 'action': 'join', 'call': _live_call_dict(c, c.execute('SELECT * FROM live_calls WHERE id=?',(call_id,)).fetchone(), g.user['id'])})
+
+
+@app.route('/api/live-calls/<int:call_id>/signals', methods=['GET','POST'])
+@login_required
+def live_call_signals_api(call_id):
+    c = get_db()
+    call = c.execute('SELECT * FROM live_calls WHERE id=?', (call_id,)).fetchone()
+    participant = c.execute('SELECT * FROM live_call_participants WHERE call_id=? AND user_id=?', (call_id, g.user['id'])).fetchone()
+    if not call or not participant: abort(404)
+    call = _live_call_refresh(c, call_id, touched_user_id=g.user['id'])
+    if not call or call['status'] == 'ended':
+        c.commit(); return jsonify({'ok': True, 'ended': True, 'call': _live_call_dict(c, call, g.user['id']), 'signals': [], 'next_id': 0})
+    if participant['status'] != 'joined':
+        return jsonify({'ok': False, 'error': 'Rejoins l’appel avant d’accéder à sa signalisation.'}), 403
+    stamp = now()
+    c.execute("UPDATE live_call_participants SET last_seen_at=? WHERE call_id=? AND user_id=? AND status='joined'", (stamp, call_id, g.user['id']))
+    if request.method == 'POST':
+        data = request.get_json(silent=True) or {}; kind = str(data.get('type','')).lower(); recipient_id = data.get('recipient_id')
+        if kind not in ('offer','answer','candidate'):
+            return jsonify({'ok': False, 'error': 'Signal de connexion invalide.'}), 400
+        try: recipient_id = int(recipient_id)
+        except (TypeError, ValueError): return jsonify({'ok': False, 'error': 'Destinataire invalide.'}), 400
+        target = c.execute("SELECT status FROM live_call_participants WHERE call_id=? AND user_id=?", (call_id, recipient_id)).fetchone()
+        if not target or target['status'] != 'joined' or recipient_id == int(g.user['id']):
+            return jsonify({'ok': False, 'error': 'Ce participant n’est pas connecté à l’appel.'}), 403
+        payload = data.get('payload', {})
+        if not isinstance(payload, dict): return jsonify({'ok': False, 'error': 'Signal incomplet.'}), 400
+        encoded = json.dumps(payload, separators=(',',':'))
+        if len(encoded) > 65000: return jsonify({'ok': False, 'error': 'Signal WebRTC trop volumineux.'}), 413
+        cur = c.execute('INSERT INTO live_call_signals(call_id,sender_id,recipient_id,signal_type,payload_json,created_at) VALUES(?,?,?,?,?,?)',
+                        (call_id, g.user['id'], recipient_id, kind, encoded, stamp))
+        c.commit()
+        return jsonify({'ok': True, 'id': cur.lastrowid}), 201
+    try: after_id = max(0, int(request.args.get('after_id','0')))
+    except ValueError: after_id = 0
+    rows = c.execute('''SELECT id,sender_id,recipient_id,signal_type,payload_json,created_at FROM live_call_signals
+                        WHERE call_id=? AND recipient_id=? AND id>? ORDER BY id LIMIT 120''',
+                     (call_id, g.user['id'], after_id)).fetchall()
+    signals = []
+    for row in rows:
+        try: payload = json.loads(row['payload_json'])
+        except (TypeError, ValueError): payload = {}
+        signals.append({'id': row['id'], 'sender_id': row['sender_id'], 'type': row['signal_type'], 'payload': payload})
+    c.commit()
+    current = c.execute('SELECT * FROM live_calls WHERE id=?', (call_id,)).fetchone()
+    return jsonify({'ok': True, 'ended': False, 'call': _live_call_dict(c, current, g.user['id']), 'signals': signals,
+                    'next_id': max([after_id] + [r['id'] for r in rows])})
+
+
+@app.route('/api/live-calls/<int:call_id>/leave', methods=['POST'])
+@login_required
+def live_call_leave_api(call_id):
+    c = get_db(); data = request.get_json(silent=True) or {}; call = c.execute('SELECT * FROM live_calls WHERE id=?',(call_id,)).fetchone()
+    participant = c.execute('SELECT * FROM live_call_participants WHERE call_id=? AND user_id=?',(call_id,g.user['id'])).fetchone()
+    if not call or not participant: abort(404)
+    if call['status'] == 'ended': return jsonify({'ok': True, 'ended': True})
+    stamp = now()
+    end_call = bool(data.get('end_call')) and int(call['initiator_id']) == int(g.user['id'])
+    if end_call:
+        _live_call_end(c, call_id, reason='Fin explicite par la personne ayant lancé l’appel.')
+    else:
+        duration = (_live_iso_seconds(max(str(call['started_at'] or ''), str(participant['joined_at'] or '')), stamp)
+                    if participant['status'] == 'joined' and call['started_at'] else
+                    (0 if participant['status'] == 'joined' else int(participant['duration_seconds'] or 0)))
+        c.execute("UPDATE live_call_participants SET status='left',left_at=?,duration_seconds=? WHERE call_id=? AND user_id=?", (stamp, duration, call_id, g.user['id']))
+        c.execute("DELETE FROM live_call_signals WHERE call_id=? AND (sender_id=? OR recipient_id=?)", (call_id,g.user['id'],g.user['id']))
+        left = c.execute("SELECT COUNT(*) FROM live_call_participants WHERE call_id=? AND status='joined'",(call_id,)).fetchone()[0]
+        if int(left or 0) == 0:
+            _live_call_end(c, call_id, reason='Le dernier participant a quitté l’appel.')
+    c.commit()
+    return jsonify({'ok': True, 'ended': bool(end_call or not c.execute("SELECT 1 FROM live_calls WHERE id=? AND status IN ('ringing','active')",(call_id,)).fetchone())})
 
 
 @app.route('/api/tutor-sessions/<int:session_id>/voice-signals', methods=['GET','POST'])
@@ -5635,7 +7169,8 @@ def tutor_session_voice_signals(session_id):
     if not row: abort(404)
     row=refresh_session_lifecycle(c,session_id); c.commit()
     due=_utc_dt(row['lesson_ends_at'])
-    if row['status']!='in_progress' or row['pedagogical_stage']!='live' or not due or datetime.now(timezone.utc)>=due:
+    own_end=row['student_end_at'] if int(g.user['id'])==int(row['student_id']) else row['tutor_end_at']
+    if own_end or row['status']!='in_progress' or row['pedagogical_stage']!='live' or not due or datetime.now(timezone.utc)>=due:
         return jsonify({'ok':False,'error':'L’appel vocal est fermé : le créneau en direct est terminé.','closed':True}),410
     if request.method=='POST':
         data=request.get_json(silent=True) or {}; kind=str(data.get('type',''))
@@ -5661,6 +7196,22 @@ def tutor_session_voice_signals(session_id):
     return jsonify({'ok':True,'closed':False,'signals':out,'next_id':max([after_id]+[r['id'] for r in rows])})
 
 
+def _return_session_escrow(c, row, reason):
+    """Return an unearned session allocation to the active monthly pot, otherwise to the student's wallet."""
+    amount=max(0,int(row['escrow_tokens'] or 0))
+    subscription_id=row['subscription_id'] if 'subscription_id' in row.keys() else None
+    if subscription_id:
+        sub=c.execute("SELECT id,status FROM tutor_monthly_subscriptions WHERE id=? AND student_id=?",(subscription_id,row['student_id'])).fetchone()
+        if sub and sub['status']=='active':
+            c.execute('UPDATE tutor_monthly_subscriptions SET monthly_escrow_tokens=monthly_escrow_tokens+?,updated_at=? WHERE id=?',(amount,now(),subscription_id))
+            append_session_journal(c,row['id'],None,'system','Montant rendu à la caisse mensuelle',f'{amount} jetons réalloués au programme #{subscription_id}. Motif : {reason}.')
+            return 'subscription'
+    if amount:
+        c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(amount,row['student_id']))
+        c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(row['student_id'],amount,'tutor_session_refund','tutor_session',row['id'],now()))
+    return 'wallet'
+
+
 @app.route('/tutor-sessions/<int:session_id>/action', methods=['POST'])
 @roles_required('learner','teacher')
 def tutor_session_action(session_id):
@@ -5671,32 +7222,78 @@ def tutor_session_action(session_id):
         if not row: c.rollback(); abort(404)
         row=refresh_session_lifecycle(c,session_id) or row
         other=row['tutor_id'] if row['student_id']==g.user['id'] else row['student_id']
-        if action=='accept' and g.user['id']==row['tutor_id'] and row['status']=='requested':
-            started=datetime.now(timezone.utc); ends=started+timedelta(hours=int(row['duration_hours'])); expires=ends+timedelta(hours=max(1,min(168,setting_int('tutor_session_room_retention_hours',72))))
+        if action=='accept' and g.user['id']==row['tutor_id'] and row['status']=='requested' and not row['accepted_at']:
+            raw_start=(request.form.get('scheduled_start_at') or row['scheduled_start_at'] or '').strip()
+            try:
+                planned=datetime.fromisoformat(raw_start) if raw_start else None
+                if planned and planned.tzinfo is None: planned=planned.replace(tzinfo=timezone.utc)
+                if not planned: raise ValueError('missing start')
+            except ValueError:
+                c.rollback(); flash('Choisis une date et une heure de début valides pour la séance.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+            current=datetime.now(timezone.utc); planned=planned.astimezone(timezone.utc)
+            if planned < current-timedelta(minutes=1) or planned > current+timedelta(days=365):
+                c.rollback(); flash('L’heure de début doit se trouver maintenant ou dans les 12 prochains mois.','danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+            planned_text=planned.isoformat(timespec='seconds'); accepted_text=now()
+            changed=c.execute("UPDATE tutor_sessions SET accepted_at=?,scheduled_start_at=?,pedagogical_stage='preparation' WHERE id=? AND status='requested' AND COALESCE(accepted_at,'')=''",(accepted_text,planned_text,session_id))
+            if changed.rowcount!=1:
+                c.rollback(); flash('Cette séance a déjà été acceptée. Recharge la page.','warning'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+            append_session_journal(c,session_id,g.user['id'],'system','Séance acceptée et planifiée',f'Le tuteur a accepté la séance et l’a planifiée pour le {planned_text}. Le mini-cours, les deux évaluations et le devoir peuvent être préparés à l’avance. Le chronomètre démarrera seulement lorsque le tuteur lancera la séance à l’heure prévue.')
+            create_notification(c,row['student_id'],'tutor_session_accepted','Séance acceptée et programmée',f'Le tuteur a accepté la séance de {row["duration_hours"]} h pour le {planned_text}. La préparation pédagogique est en cours ; le salon synchrone s’ouvrira au lancement.',url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-accepted:{session_id}')
+        elif action=='start' and g.user['id']==row['tutor_id'] and row['status']=='requested' and row['accepted_at']:
+            planned=_utc_dt(row['scheduled_start_at']); current=datetime.now(timezone.utc)
+            if not planned or current < planned:
+                c.rollback(); flash('Le démarrage sera autorisé à l’heure prévue : '+(row['scheduled_start_at'] or 'non définie')+'.','warning'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+            prep_missing=session_preparation_check(c,session_id)
+            if prep_missing:
+                c.rollback(); flash('Bot Campus bloque START : termine la préparation pédagogique avant de lancer la séance. À compléter : '+ '; '.join(prep_missing),'danger'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+            started=current; ends=started+timedelta(hours=int(row['duration_hours'])); expires=ends+timedelta(hours=max(1,min(168,setting_int('tutor_session_room_retention_hours',72))))
             started_text=started.isoformat(timespec='seconds'); ends_text=ends.isoformat(timespec='seconds'); expires_text=expires.isoformat(timespec='seconds')
-            c.execute("UPDATE tutor_sessions SET status='in_progress',accepted_at=?,lesson_started_at=?,lesson_ends_at=?,student_room_expires_at=?,pedagogical_stage='live' WHERE id=?",(started_text,started_text,ends_text,expires_text,session_id)); append_session_journal(c,session_id,g.user['id'],'system','Séance acceptée',f"Le tuteur a accepté la séance. Le créneau en direct se termine à {ends_text}. Les évaluations et le devoir seront dévoilés à l’élève après ce délai."); create_notification(c,row['student_id'],'tutor_session_accepted','Séance acceptée',f'Le tuteur a accepté la séance. Le créneau de {row["duration_hours"]} h commence maintenant ; les ressources pédagogiques apparaîtront à la fin du créneau.',url_for('tutor_sessions'),f'tutor-session-accepted:{session_id}')
+            changed=c.execute("UPDATE tutor_sessions SET status='in_progress',lesson_started_at=?,lesson_ends_at=?,student_room_expires_at=?,pedagogical_stage='live' WHERE id=? AND status='requested' AND accepted_at<>''",(started_text,ends_text,expires_text,session_id))
+            if changed.rowcount!=1:
+                c.rollback(); flash('Cette séance n’est plus en attente de démarrage. Recharge la page.','warning'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+            append_session_journal(c,session_id,g.user['id'],'system','Séance synchrone démarrée',f'Le tuteur a lancé le salon synchrone à {started_text}. Le créneau se termine à {ends_text}.')
+            for uid in (row['student_id'],row['tutor_id']): create_notification(c,uid,'tutor_session_started','Séance synchrone démarrée',f'La séance #{session_id} est lancée. Le chronomètre officiel est démarré et le salon audio/vidéo devient accessible.',url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-started:{session_id}:{uid}')
         elif action=='reject' and g.user['id']==row['tutor_id'] and row['status']=='requested':
-            c.execute("UPDATE users SET token_balance=token_balance+? WHERE id=?",(row['escrow_tokens'],row['student_id'])); c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(row['student_id'],row['escrow_tokens'],'tutor_session_refund','tutor_session',session_id,now())); c.execute("UPDATE tutor_sessions SET status='refunded',closed_at=?,owner_decision='tutor_rejected' WHERE id=?",(now(),session_id)); append_session_journal(c,session_id,g.user['id'],'system','Séance refusée',"Le tuteur a refusé la demande et les jetons ont été restitués à l’élève."); create_notification(c,row['student_id'],'tutor_session_refund','Séance refusée','Le montant réservé a été restitué à ton portefeuille.',url_for('wallet'),f'tutor-session-refund:{session_id}')
+            refund_target=_return_session_escrow(c,row,'le tuteur a refusé la réservation')
+            c.execute("UPDATE tutor_sessions SET status='refunded',closed_at=?,owner_decision='tutor_rejected' WHERE id=?",(now(),session_id)); append_session_journal(c,session_id,g.user['id'],'system','Séance refusée',"Le tuteur a refusé la demande. Le montant non gagné a été rendu à la caisse du programme mensuel ou au portefeuille de l’élève."); create_notification(c,row['student_id'],'tutor_session_refund','Séance refusée','La séance a été refusée. Les jetons ont été rendus à la caisse de ton programme mensuel si elle reste active, sinon à ton portefeuille.',url_for('tutor_subscriptions') if refund_target=='subscription' else url_for('wallet'),f'tutor-session-refund:{session_id}')
+            if row['student_request_id']:
+                c.execute("UPDATE tutor_request_applications SET status='rejected',updated_at=? WHERE id=? AND status='selected'",(now(),row['application_id']))
+                c.execute("UPDATE student_tutor_requests SET status='open',selected_application_id=NULL,selected_session_id=NULL,updated_at=? WHERE id=? AND selected_session_id=?",(now(),row['student_request_id'],session_id))
+                create_notification(c,row['student_id'],'tutor_market_reopened','Ta demande de tutorat est de nouveau ouverte','Le tuteur choisi a refusé. Tes jetons ont été rendus et tu peux choisir une autre proposition dans le marché.',url_for('tutor_market_requests')+f'#request-{row["student_request_id"]}',f'tutor-market-reopened:{session_id}')
         elif action=='cancel' and g.user['id']==row['student_id'] and row['status']=='requested':
-            c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(row['escrow_tokens'],row['student_id'])); c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(row['student_id'],row['escrow_tokens'],'tutor_session_refund','tutor_session',session_id,now())); c.execute("UPDATE tutor_sessions SET status='cancelled',closed_at=? WHERE id=?",(now(),session_id)); append_session_journal(c,session_id,g.user['id'],'system','Séance annulée',"L’élève a annulé la séance et les jetons ont été restitués.")
+            refund_target=_return_session_escrow(c,row,'l’élève a annulé avant le début')
+            c.execute("UPDATE tutor_sessions SET status='cancelled',closed_at=? WHERE id=?",(now(),session_id)); append_session_journal(c,session_id,g.user['id'],'system','Séance annulée',"L’élève a annulé avant le début. Le montant a été rendu à la caisse du programme mensuel ou au portefeuille selon son statut.")
+            if row['student_request_id']:
+                c.execute("UPDATE tutor_request_applications SET status='pending',updated_at=? WHERE id=? AND status='selected'",(now(),row['application_id']))
+                c.execute("UPDATE student_tutor_requests SET status='open',selected_application_id=NULL,selected_session_id=NULL,updated_at=? WHERE id=? AND selected_session_id=?",(now(),row['student_request_id'],session_id))
+                create_notification(c,row['tutor_id'],'tutor_market_reopened','L’élève a annulé la réservation','La séance a été annulée et l’élève remboursé. La demande est rouverte dans le marché.',url_for('tutor_market_requests')+f'#request-{row["student_request_id"]}',f'tutor-market-cancelled:{session_id}')
         elif action=='end' and row['status']=='in_progress':
-            due=_utc_dt(row['lesson_ends_at'])
-            if not due or datetime.now(timezone.utc) < due:
-                c.rollback(); flash('La durée réservée est toujours en cours. La clôture sera disponible à la fin du créneau.', 'warning'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
-            if row['pedagogical_stage']=='live':
-                c.rollback(); flash('Le créneau direct n’est pas encore arrivé à son terme côté serveur. Recharge la page dans un instant.', 'warning'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+            col='student_end_at' if g.user['id']==row['student_id'] else 'tutor_end_at'
+            if row[col]:
+                c.rollback(); flash('Ta fin de séance est déjà enregistrée.','info'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
+            if row['pedagogical_stage'] not in ('live','assessment','review'):
+                c.rollback(); flash('Cette séance ne peut plus être terminée depuis ce statut.','warning'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
             if g.user['id']==row['tutor_id']:
                 own_entries=c.execute("SELECT COUNT(*) FROM tutor_session_journal WHERE session_id=? AND author_id=? AND entry_type<>'system'",(session_id,g.user['id'])).fetchone()[0]
                 if own_entries<1:
                     c.rollback(); flash('Avant de terminer, le tuteur doit ajouter au moins une entrée au journal : sujet travaillé, exercices ou acquis.','warning'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
-            append_session_journal(c,session_id,g.user['id'],'system','Fin déclarée par le participant',f"{g.user['display_name']} a déclaré la fin de sa séance à {now()}.")
-            col='student_end_at' if g.user['id']==row['student_id'] else 'tutor_end_at'
-            if row[col]: c.rollback(); flash('Ta fin de séance est déjà enregistrée.','info'); return redirect(url_for('tutor_sessions'))
-            c.execute(f'UPDATE tutor_sessions SET {col}=? WHERE id=?',(now(),session_id))
+            end_stamp=now()
+            append_session_journal(c,session_id,g.user['id'],'system','Fin déclarée par le participant',f"{g.user['display_name']} a déclaré la fin de sa séance à {end_stamp}.")
+            c.execute(f'UPDATE tutor_sessions SET {col}=? WHERE id=?',(end_stamp,session_id))
             refreshed=c.execute('SELECT * FROM tutor_sessions WHERE id=?',(session_id,)).fetchone()
+            # Participant who ended must leave the live room immediately; the other may finish their own checklist.
             if refreshed['student_end_at'] and refreshed['tutor_end_at']:
-                c.execute("UPDATE tutor_sessions SET status='awaiting_confirmation',confirmation_requested_at=? WHERE id=?",(now(),session_id)); append_session_journal(c,session_id,g.user['id'],'system','Confirmation conjointe demandée',"Les deux participants ont indiqué la fin de la séance. Chacun doit confirmer si elle a été réalisée.")
-                for uid in (row['student_id'],row['tutor_id']): create_notification(c,uid,'tutor_session_confirmation','Confirmation de fin de séance requise','Les deux parties ont signalé la fin. Confirme si la séance a été réalisée, sinon indique « Non » afin de déclencher le traitement correspondant.',url_for('tutor_sessions'),f'tutor-session-confirm:{session_id}:{uid}')
+                expiry=(datetime.now(timezone.utc)+timedelta(hours=max(1,min(168,setting_int('tutor_session_room_retention_hours',72))))).isoformat(timespec='seconds')
+                c.execute("UPDATE tutor_sessions SET status='awaiting_confirmation',pedagogical_stage='assessment',tutor_room_ended_at=?,assessment_released_at=?,student_room_expires_at=CASE WHEN student_room_expires_at='' OR student_room_expires_at IS NULL THEN ? ELSE ? END,confirmation_requested_at=? WHERE id=?",(end_stamp,end_stamp,expiry,expiry,end_stamp,session_id))
+                c.execute('DELETE FROM tutor_session_voice_signals WHERE session_id=?',(session_id,))
+                for live_call in c.execute("SELECT id FROM live_calls WHERE context_type='tutor_session' AND context_id=? AND status IN ('ringing','active')",(session_id,)).fetchall():
+                    _live_call_end(c,live_call['id'],reason='Les deux participants ont terminé la séance de tutorat.')
+                append_session_journal(c,session_id,g.user['id'],'system','Confirmation conjointe demandée',"Les deux participants ont indiqué la fin de la séance. Le salon en direct est fermé et chacun doit confirmer si la séance a bien eu lieu. Le paiement reste bloqué jusqu’à la décision du propriétaire.")
+                preliminary_report=generate_tutor_session_report(c,session_id)
+                notify_owner_action(c,f'tutor-session-owner-review-prelim:{session_id}','Séance terminée — rapport Bot Campus prêt',f"La séance #{session_id} est terminée. Le rapport préliminaire est prêt ; les deux participants doivent confirmer la réalisation avant toute décision de paiement ou de remboursement. {preliminary_report['summary']}",url_for('owner_commerce')+'#sessions')
+                for uid in (row['student_id'],row['tutor_id']): create_notification(c,uid,'tutor_session_confirmation','Confirmation de fin de séance requise','Le salon est fermé. Confirme si la séance a réellement eu lieu. Le paiement au tuteur ne sera débloqué qu’après le contrôle du propriétaire.',url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-confirm:{session_id}:{uid}')
+            else:
+                create_notification(c,other,'tutor_session_participant_finished','Un participant a terminé sa séance',f'{g.user["display_name"]} a terminé. Termine également la séance pour fermer le salon et ouvrir les confirmations.',url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-one-ended:{session_id}:{other}')
         elif action in ('confirm_yes','confirm_no') and row['status']=='awaiting_confirmation':
             val=1 if action=='confirm_yes' else 0; col='student_confirm' if g.user['id']==row['student_id'] else 'tutor_confirm'
             if row[col] is not None: c.rollback(); flash('Ta réponse est déjà enregistrée.','info'); return redirect(url_for('tutor_sessions'))
@@ -5707,36 +7304,26 @@ def tutor_session_action(session_id):
             append_session_journal(c,session_id,g.user['id'],'system','Confirmation de fin enregistrée',journal_text)
             refreshed=c.execute('SELECT * FROM tutor_sessions WHERE id=?',(session_id,)).fetchone()
             if refreshed['student_confirm'] is not None and refreshed['tutor_confirm'] is not None:
-                if refreshed['student_confirm']==1 and refreshed['tutor_confirm']==1:
-                    missing_requirements=session_pedagogy_check(c,session_id)
-                    if missing_requirements:
-                        note='Conditions pédagogiques manquantes : ' + '; '.join(missing_requirements)
-                        c.execute("UPDATE tutor_sessions SET status='disputed',owner_decision='pedagogical_requirements_missing',owner_note=? WHERE id=?",(note,session_id))
-                        append_session_journal(c,session_id,None,'system','Paiement suspendu — exigences pédagogiques non remplies',note)
-                        notify_owner_action(c,f'session-pedagogy-dispute:{session_id}','Paiement bloqué — séance pédagogique incomplète',f'Les deux réponses sont Oui mais le tuteur n’a pas satisfait aux conditions obligatoires de la séance #{session_id} : ' + '; '.join(missing_requirements),url_for('owner_commerce')+'#sessions')
-                        for uid in (refreshed['student_id'],refreshed['tutor_id']): create_notification(c,uid,'session_pedagogy_incomplete','Paiement suspendu','Les confirmations sont enregistrées, mais le paiement est bloqué : les conditions pédagogiques obligatoires n’ont pas été satisfaites. Le propriétaire examinera le dossier.',url_for('tutor_sessions')+f'#session-{session_id}',f'session-pedagogy-incomplete:{session_id}:{uid}')
-                    else:
-                        commission_pct=float(setting_value('commercial_commission_percent','0')); fee=min(refreshed['escrow_tokens'],int(round(refreshed['escrow_tokens']*commission_pct/100))); tutor_gain=refreshed['escrow_tokens']-fee
-                        c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(tutor_gain,refreshed['tutor_id']))
-                        if tutor_gain: c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(refreshed['tutor_id'],tutor_gain,'tutor_session_earned','tutor_session',session_id,now()))
-                        if fee: record_platform_event(c,f'session-commission:{session_id}','platform_commission_tokens','tutor_session',session_id,refreshed['tutor_id'],fee,fee*setting_int('token_price_fcfa',100),f'Commission de {fee} jeton(s) sur la séance #{session_id}.')
-                        c.execute("UPDATE tutor_sessions SET status='settled',closed_at=?,owner_decision='both_confirmed_yes' WHERE id=?",(now(),session_id))
-                        append_session_journal(c,session_id,g.user['id'],'system','Séance validée et réglée',f'Les deux participants ont répondu Oui. {refreshed["escrow_tokens"]} jetons ont été libérés de la caisse, dont {tutor_gain} crédités au tuteur et {fee} prélevés en commission.')
-                        body=f'La séance #{session_id} est confirmée. {tutor_gain} jetons ont été crédités au tuteur.'
-                        for uid in (refreshed['student_id'],refreshed['tutor_id']): create_notification(c,uid,'tutor_session_settled','Séance validée',body,url_for('tutor_sessions'),f'tutor-session-settled:{session_id}:{uid}')
-                elif refreshed['student_confirm']==0 and refreshed['tutor_confirm']==0:
-                    c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(refreshed['escrow_tokens'],refreshed['student_id']))
-                    c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(refreshed['student_id'],refreshed['escrow_tokens'],'tutor_session_refund','tutor_session',session_id,now()))
-                    c.execute("UPDATE tutor_sessions SET status='refunded',closed_at=?,owner_decision='both_confirmed_no' WHERE id=?",(now(),session_id))
-                    append_session_journal(c,session_id,g.user['id'],'system','Séance annulée et élève remboursé',f'Les deux participants ont répondu Non. {refreshed["escrow_tokens"]} jetons ont été restitués à l’élève.')
-                    body='Les deux parties ont indiqué que la session n’a pas été réalisée. Les jetons ont été restitués à l’élève.'
-                    for uid in (refreshed['student_id'],refreshed['tutor_id']): create_notification(c,uid,'tutor_session_refunded','Remboursement effectué',body,url_for('wallet' if uid==refreshed['student_id'] else 'tutor_sessions'),f'tutor-session-refund:{session_id}:{uid}')
+                report=generate_tutor_session_report(c,session_id)
+                both_yes=refreshed['student_confirm']==1 and refreshed['tutor_confirm']==1
+                if both_yes and not report['missing']:
+                    decision='awaiting_owner_release'
+                    title='Séance confirmée — paiement à débloquer'
+                    body=f'Les deux participants ont confirmé la séance #{session_id}. Le rapport Bot Campus est prêt. Les jetons restent en caisse jusqu’à ta décision de paiement ou remboursement.'
+                    participant_body='Les deux confirmations sont positives. Le paiement n’est pas encore envoyé au tuteur : le propriétaire doit examiner le rapport et débloquer le règlement.'
                 else:
-                    c.execute("UPDATE tutor_sessions SET status='disputed' WHERE id=?",(session_id,))
-                    append_session_journal(c,session_id,g.user['id'],'system','Litige ouvert',f'Les réponses sont contradictoires : élève={"Oui" if refreshed["student_confirm"]==1 else "Non"}, tuteur={"Oui" if refreshed["tutor_confirm"]==1 else "Non"}. Les jetons restent bloqués jusqu’à la décision du propriétaire.')
-                    notify_owner_action(c,f'tutor-session-dispute:{session_id}','Litige sur une séance de tutorat',f'Les confirmations de la séance #{session_id} sont contradictoires. Décision nécessaire.',url_for('owner_commerce')+'#sessions')
+                    decision='needs_owner_review'
+                    title='Séance à examiner — remboursement requis ou recommandé'
+                    body=f'La séance #{session_id} nécessite une décision. Confirmations élève/tuteur = {refreshed["student_confirm"]}/{refreshed["tutor_confirm"]}. Rapport Bot Campus : {report["summary"]}'
+                    participant_body='Bot Campus a transmis son rapport au propriétaire. Aucun paiement n’est débloqué automatiquement ; le dossier sera examiné.'
+                note=report['summary'] + (' Contrôles manquants : ' + '; '.join(report['missing']) if report['missing'] else '')
+                c.execute("UPDATE tutor_sessions SET status='disputed',owner_decision=?,owner_note=? WHERE id=?",(decision,note,session_id))
+                append_session_journal(c,session_id,None,'system','Rapport Bot Campus généré',report['summary'])
+                c.execute("UPDATE tutor_session_reports SET owner_status='pending' WHERE session_id=?",(session_id,))
+                notify_owner_action(c,f'tutor-session-owner-review:{session_id}',title,body,url_for('owner_commerce')+'#sessions')
+                for uid in (refreshed['student_id'],refreshed['tutor_id']): create_notification(c,uid,'tutor_session_owner_review','Rapport transmis au propriétaire',participant_body,url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-owner-review:{session_id}:{uid}')
             else:
-                create_notification(c,other,'tutor_session_confirmation','Confirmation enregistrée','L’autre participant a répondu. Enregistre ta réponse pour finaliser la séance.',url_for('tutor_sessions'),f'tutor-session-confirm-response:{session_id}:{other}')
+                create_notification(c,other,'tutor_session_confirmation','Confirmation enregistrée','L’autre participant a répondu. Enregistre ta réponse pour transmettre le rapport Bot Campus au propriétaire.',url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-confirm-response:{session_id}:{other}')
         else:
             c.rollback(); abort(400)
         log_action('tutor_session_action','tutor_session',session_id,action); c.commit(); flash('Action enregistrée.','success')
@@ -5753,19 +7340,21 @@ def owner_resolve_tutor_session(session_id):
         c.execute('BEGIN IMMEDIATE'); row=c.execute("SELECT * FROM tutor_sessions WHERE id=? AND status='disputed'",(session_id,)).fetchone()
         if not row: c.rollback(); flash('Le litige n’est plus ouvert.','warning'); return redirect(url_for('owner_commerce')+'#sessions')
         if decision=='pay_tutor':
+            if row['student_confirm'] != 1 or row['tutor_confirm'] != 1:
+                c.rollback(); flash('Paiement interdit : l’élève et le tuteur doivent tous les deux confirmer « Oui ». Pour toute autre combinaison, rembourse l’élève après examen.','danger'); return redirect(url_for('owner_commerce')+'#sessions')
             missing_requirements=session_pedagogy_check(c,session_id)
             if missing_requirements:
-                c.rollback(); flash('Paiement impossible : les conditions pédagogiques obligatoires manquent. La seule action autorisée ici est le remboursement de l’élève. Détails : ' + '; '.join(missing_requirements), 'danger'); return redirect(url_for('owner_commerce')+'#sessions')
+                c.rollback(); flash('Paiement impossible : les conditions pédagogiques obligatoires manquent. Seul le remboursement de l’élève est autorisé. Détails : ' + '; '.join(missing_requirements), 'danger'); return redirect(url_for('owner_commerce')+'#sessions')
             pct=float(setting_value('commercial_commission_percent','0')); commission=min(row['escrow_tokens'],int(round(row['escrow_tokens']*pct/100))); amount=row['escrow_tokens']-commission
             c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(amount,row['tutor_id']))
             if amount: c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(row['tutor_id'],amount,'tutor_session_owner_award','tutor_session',session_id,now()))
             if commission: record_platform_event(c,f'session-commission:{session_id}','platform_commission_tokens','tutor_session',session_id,row['tutor_id'],commission,commission*setting_int('token_price_fcfa',100),f'Commission validée par le propriétaire sur le litige #{session_id}.')
             status='settled'; body=f'Après examen, le propriétaire a décidé de payer {amount} jetons au tuteur. {note}'
         else:
-            c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(row['escrow_tokens'],row['student_id']))
-            c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(row['student_id'],row['escrow_tokens'],'tutor_session_owner_refund','tutor_session',session_id,now()))
-            status='refunded'; body=f'Après examen, le propriétaire a décidé de rembourser les jetons à l’élève. {note}'
+            refund_target=_return_session_escrow(c,row,'décision de remboursement par le propriétaire')
+            status='refunded'; body=('Après examen, le propriétaire a décidé de rembourser la séance. Les jetons ont été rendus à la caisse de ton programme mensuel.' if refund_target=='subscription' else 'Après examen, le propriétaire a décidé de rembourser les jetons à ton portefeuille.') + (f' {note}' if note else '')
         c.execute("UPDATE tutor_sessions SET status=?,closed_at=?,owner_decision=?,owner_note=? WHERE id=?",(status,now(),decision,note,session_id))
+        c.execute("UPDATE tutor_session_reports SET owner_status=?,reviewed_by=?,reviewed_at=?,owner_note=? WHERE session_id=?",('paid' if decision=='pay_tutor' else 'refunded',g.user['id'],now(),note,session_id))
         append_session_journal(c,session_id,g.user['id'],'system','Litige tranché par le propriétaire',f'Décision : {"paiement du tuteur" if decision=="pay_tutor" else "remboursement de l’élève"}. Motif : {note or "Aucun motif supplémentaire fourni."}')
         for uid in (row['student_id'],row['tutor_id']): create_notification(c,uid,'tutor_session_owner_decision','Décision du litige',body,url_for('tutor_sessions'),f'tutor-session-owner-decision:{session_id}:{uid}')
         log_action('tutor_session_dispute_resolved','tutor_session',session_id,f'{decision}; note={note}'); c.commit(); flash('Décision du litige enregistrée.','success')
@@ -5928,6 +7517,24 @@ def owner_complaint_decision(complaint_id):
     for uid in {row['complainant_id'],row['target_user_id']}:
         create_notification(c,uid,'complaint_decision','Mise à jour d’une réclamation',f'Le statut de la réclamation #{complaint_id} est désormais : {decision}. {note}',url_for('complaints_page'),f'complaint-status:{complaint_id}:{decision}:{uid}')
     log_action('complaint_decision','complaint',complaint_id,f'{decision}; {note}'); c.commit(); flash('Réclamation mise à jour.','success'); return redirect(url_for('owner_complaints'))
+
+def _chat_retention_worker_loop():
+    """Background periodic cleanup; per-database lease coordinates multiple WSGI workers."""
+    while True:
+        time.sleep(60)
+        try:
+            with app.app_context():
+                _run_chat_retention_cleanup(force=True)
+        except Exception as exc:
+            app.logger.warning('Worker de rétention des chats en échec (%s)', type(exc).__name__)
+
+
+# Automatic retention should not require a browser to keep requesting pages. Each WSGI
+# process may have this daemon, but the DB lease ensures only one does the work per pass.
+# Unit tests can turn it off before importing this module.
+if os.environ.get('CAMPUS_DISABLE_CHAT_RETENTION_WORKER', '').strip().lower() not in {'1', 'true', 'yes'}:
+    threading.Thread(target=_chat_retention_worker_loop, name='campus-chat-retention', daemon=True).start()
+
 
 if __name__=='__main__':
     if os.environ.get('VAGABOND_PRODUCTION')=='1':

@@ -8,6 +8,7 @@
     <div class="chat-room-heading"><h1 id="direct-chat-title">{{ target.display_name }}</h1><p><span class="chat-status-dot"></span> Conversation individuelle · privée</p></div>
     <a class="button secondary small" href="{{ url_for('inbox') }}">Boîte de réception</a>
   </header>
+  {% include '_live_call_panel.html' %}
   <div class="chat-list chat-timeline" id="direct-chat-list" data-last-id="{{ messages[-1].id if messages else 0 }}" role="log" aria-label="Messages avec {{ target.display_name }}" aria-live="polite" aria-relevant="additions text">
     {% for m in messages %}
     <article class="chat-message {% if m.sender_id==current_user.id %}is-mine{% endif %}" data-message-id="{{ m.id }}">
@@ -45,4 +46,5 @@ const reportTemplate={{ url_for('report_direct_message',message_id=999999)|tojso
  const syncCount=()=>{if(count&&input)count.textContent=input.value.length+' / 2000';};input?.addEventListener('input',syncCount);syncCount();input?.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();if((input.value.trim()||document.getElementById('direct-attachment-input')?.files.length)&&form?.requestSubmit)form.requestSubmit();}});box.scrollTop=box.scrollHeight;setInterval(poll,2200);
 })();
 </script>
+{% include '_live_call_script.html' %}
 {% endblock %}

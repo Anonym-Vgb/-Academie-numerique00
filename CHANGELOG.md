@@ -1,3 +1,56 @@
+# 1.5.2 — Marché du tutorat, offres étudiantes et sessions payantes (version de travail)
+
+- Correction du contact direct depuis l’annuaire des tuteurs et les offres : les élèves peuvent ouvrir la conversation privée avec le tuteur choisi. Les tuteurs peuvent également contacter l’élève qui a publié une demande.
+- Nouveau marché des demandes de tutorat : un élève publie sa matière, son objectif, son format souhaité, sa durée, son budget indicatif et ses disponibilités ; les tuteurs vérifiés peuvent candidater avec leur tarif, leur durée, leur format et une proposition d’horaire.
+- Le choix final appartient à l’élève. Les candidatures d’un même tuteur à une même demande sont uniques ; les contrôles serveur vérifient le format et le budget indiqué.
+- Réservation commerciale et séquestre de jetons lors du choix : débit conditionnel du solde, création d’une séance liée à la demande et notification des parties. Le tuteur doit accepter avant le démarrage de la séance.
+- En cas de refus par le tuteur ou d’annulation autorisée, les jetons sont remboursés et la demande est rouverte afin que l’élève puisse choisir une autre candidature sans recommencer sa demande.
+- Les offres tutorales affichent les tarifs, la durée, le mode de séance (audio, vidéo, salon privé ou combinaison) et les disponibilités. Les appels audio/vidéo existants peuvent être utilisés dans une séance synchronisée ; ils ne sont pas enregistrés par l’application et l’historique conserve uniquement des métadonnées et durées.
+- Les salons privés sont associés à une séance commerciale payante qui inclut le salon. Seul le tuteur lié à la séance peut créer le salon et l’élève correspondant est invité automatiquement. Les anciens salons actifs non liés à une séance payante sont fermés au cours du nettoyage ; aucune nouvelle salle gratuite n’est créée par le flux de tutorat.
+- Les demandes étudiantes détaillées sont visibles dans le marché par les tuteurs dont le profil commercial et les documents requis sont validés. Les utilisateurs non vérifiés ne peuvent pas candidater. Le mode commercial reste désactivé par défaut et se contrôle depuis la gestion commerciale du propriétaire.
+- Vérifications locales : `py_compile` sur les modules Python concernés ; 11 tests hors ligne du connecteur PostgreSQL réussis ; 3 tests SQL hors ligne du cycle candidature/réservation/remboursement réussis ; 90 gabarits HTML/Jinja analysés sans erreur.
+- Limite : l’application complète n’a pas été exécutée dans ce conteneur car Flask n’y est pas installé ; les tests d’intégration sur PostgreSQL Render, ainsi que les appels synchrones entre plusieurs navigateurs, restent à confirmer après déploiement.
+
+---
+
+# 1.5.1 — Centre de commandement propriétaire (version de travail)
+
+- Refonte de l’arrivée propriétaire : `/admin` redirige vers un centre de commandement séparé ; les outils de gestion détaillés restent accessibles depuis `/owner/advanced-console`.
+- Nouveau tableau de bord opérationnel avec priorités en direct, indicateurs de comptes, paiements, médias, appels actifs et liens regroupés par domaines métier.
+- Nouvelle navigation propriétaire organisée en sections : commandement, finances, pédagogie, confiance/modération, bots et communauté.
+- Ajout d’un radar fixe « RADAR CAMPUS » sur les pages du propriétaire, actualisé toutes les cinq secondes, réductible et adapté aux petits écrans.
+- Le radar expose seulement des métadonnées opérationnelles (compteurs, zone agrégée et événements résumés). Il ne retourne ni contenu des messages privés, ni adresses IP, ni détails sensibles, ni flux audio/vidéo.
+- Ajout d’un journal d’événements propriétaire et de compteurs pour appels actifs / utilisateurs présents / actions en attente, avec indication claire que ce n’est pas un flux de caméra.
+- La file des actions prioritaires conserve les liens vers les écrans de gestion détaillés et évite de perdre l’accès aux formulaires complets.
+- Vérifications effectuées : compilation Python, analyse Jinja des 89 gabarits, contrôle des 195 références `url_for`, syntaxe JavaScript du centre et du radar avec Node.js, et 11 tests hors ligne du connecteur PostgreSQL.
+- Limite : les tests d’intégration Flask n’ont pas été exécutés dans l’environnement de préparation car Flask n’y est pas installé ; l’affichage réel sur Render et l’utilisation simultanée du radar restent à confirmer après déploiement.
+
+---
+
+# 1.5.1 — Appels audio/vidéo en direct sans enregistrement (version de travail)
+
+- Ajout des appels audio et vidéo WebRTC dans le chat général, les conversations individuelles, les espaces de travail actifs et les séances de tutorat pendant leur créneau en direct.
+- Interface d’invitation par participants : chaque invité choisit « Participer » ou « Remettre à plus tard » ; les invitations expirent après 10 minutes sans réponse. Maximum de 6 personnes par appel pour limiter la charge de connexions pair-à-pair.
+- Chronométrage serveur : heure de début, heure de fin, durée globale et durée de présence de chaque participant, avec historique privé pour les participants de l’espace concerné.
+- Les flux audio/vidéo passent directement entre navigateurs avec WebRTC et ne sont ni envoyés comme fichiers ni enregistrés par l’application. Seuls les signaux techniques nécessaires à la connexion (SDP/ICE) sont temporairement inscrits en base, puis supprimés en fin d’appel ou par le nettoyeur des appels abandonnés. Les métadonnées d’historique restent disponibles.
+- Ajout d’un contrôle périodique des appels abandonnés : fermeture des invitations sans réponse après 10 minutes, détection des participants inactifs depuis 5 minutes, purge des signaux temporaires d’appels terminés.
+- Correction de l’en-tête `Permissions-Policy` pour autoriser caméra et microphone dans le site lui-même ; le navigateur demande toujours une autorisation explicite.
+- Renforcement des contrôles d’accès aux appels : seuls les membres approuvés et habilités dans le contexte peuvent être invités ; une personne ne peut pas participer à plusieurs appels actifs en même temps ; les signaux sont limités aux participants de l’appel.
+- Vérifications : compilation Python, 88 gabarits Jinja, 192 références de routes sans référence manquante, syntaxe JavaScript avec Node, 11 tests hors ligne du connecteur PostgreSQL, scénario SQLite de création/fin d’appel et suppression des signaux temporaires.
+- Limites de test : les tests Flask intégrés et l’appel réel entre deux appareils n’ont pas pu être exécutés dans l’environnement de préparation. L’ICE utilise des serveurs STUN publics ; certains réseaux stricts peuvent nécessiter un serveur TURN pour établir une connexion fiable.
+
+---
+
+# 1.5.1 — Rétention automatique configurable des chats (version de travail)
+- Ajout d’un nettoyage serveur périodique des pièces jointes des chats : délai initial de 15 minutes, réglable depuis Paramètres de Bot Campus.
+- Le nettoyage cible uniquement les médias associés aux messages de chat général, conversations individuelles, groupes, espaces de travail et chats de séances de tutorat ; les médias des salons, enregistrements et journaux pédagogiques indépendants restent préservés.
+- Les images et vidéos de cours, ressources pédagogiques, documents de groupe/espace de travail, comptes, inscriptions, progression, résultats, paiements, notifications, journal d’activité et autres données système ne sont pas visés par la rétention de chat.
+- Ajout d’une politique distincte de conservation des messages écrits, activée par défaut avec une durée initiale de 30 jours, réglable de 1 à 3650 jours.
+- Ajout d’un bouton propriétaire « Exécuter le nettoyage selon les paramètres », de compteurs d’éléments candidats et de traces Bot Campus.
+- Un contrôleur d’arrière-plan vérifie environ toutes les 60 secondes, avec bail partagé dans la base pour éviter l’exécution simultanée par plusieurs travailleurs Gunicorn ; le contrôle avant requête sert de secours.
+- Limite d’hébergement : lorsque l’instance Render est en veille, le contrôleur s’arrête et reprend au réveil ; le délai ne peut pas être garanti à la seconde près pendant la veille.
+- Contrôles : compilation Python, 11 tests du connecteur PostgreSQL, 2 tests isolés de rétention, analyse des gabarits Jinja avec filtre applicatif. Les tests d’intégration Flask et une connexion réelle à PostgreSQL Render restent à exécuter après déploiement.
+
 ## Correctif cumulatif — aperçu et téléchargement des médias (2026-10-21)
 
 - Cause identifiée : le contrôle d’authentification impose `tab_session` sur les routes protégées, mais les URL d’images/vidéos dans les chats n’incluaient pas ce marqueur. Le navigateur recevait donc une redirection vers la connexion au lieu des octets du média, ce qui empêchait l’aperçu avant certification comme la lecture après certification.
@@ -259,3 +312,11 @@
 - Migrations SQLite additives et idempotentes ; corrections précédentes de Service Worker et sessions conservées.
 - Vérifications : compilation Python, analyse de 85 gabarits Jinja, syntaxe de 5 blocs JavaScript, initialisation SQLite répétée, test de création des objets compétition/duel et test de départage d’un duel à scores égaux.
 - Limite connue : les tests complets d’intégration Flask n’ont pas été exécutés dans l’environnement de préparation ; cette archive reste destinée aux tests du site en ligne.
+
+## Version 1.5.2 — Gouvernance du tutorat, présence et négociation (version intermédiaire)
+- Lorsqu'une séance est terminée par les deux participants, Bot Campus crée immédiatement un rapport préliminaire et notifie le propriétaire avant la collecte finale des confirmations.
+- Le propriétaire voit le rapport préliminaire pendant que les confirmations sont encore en attente, puis le rapport consolidé après les deux réponses.
+- Le bouton Terminer ferme l'accès individuel au salon : le participant qui a terminé ne peut plus suivre le fil en direct, envoyer de messages, modifier le journal ni modifier les ressources de préparation.
+- Ajout d'un seuil de présence technique du tuteur configurable depuis Bot Campus → Paramètres (30 % par défaut, 0 pour désactiver ce seuil). Le seuil contribue à la conformité pédagogique et au rapport, mais ne prétend pas prouver l'attention réelle.
+- Conservation du paiement en caisse jusqu'à une décision explicite du propriétaire ; les confirmations positives seules ne déclenchent jamais un versement automatique.
+- Renforcement des tests hors ligne du programme mensuel négocié, des deux évaluations, du devoir, des confirmations, des décisions propriétaire et de la fermeture d'accès après la fin de séance.

@@ -7,6 +7,7 @@ TEMP = tempfile.TemporaryDirectory()
 os.environ['VAGABOND_DB'] = str(Path(TEMP.name) / 'test.sqlite3')
 os.environ['VAGABOND_SECRET_KEY'] = 'test-only-secret-do-not-use-in-production'
 os.environ['VAGABOND_OWNER_REGISTRATION_PIN'] = 'test-owner-registration-key-2026-secure'
+os.environ['CAMPUS_DISABLE_CHAT_RETENTION_WORKER'] = '1'
 import app as campus
 
 class CampusSmokeTests(unittest.TestCase):
@@ -232,7 +233,10 @@ class CampusSmokeTests(unittest.TestCase):
         self.assertEqual(response.status_code,409)
         self.assertIn('déjà actif sur un autre appareil ou navigateur',response.get_data(as_text=True))
         # The original client remains authenticated and the second has no session.
-        self.assertEqual(self.client.get('/admin',follow_redirects=False).status_code,200)
+        owner_landing=self.client.get('/admin',follow_redirects=False)
+        self.assertEqual(owner_landing.status_code,302)
+        self.assertIn('/owner/control-center',owner_landing.headers.get('Location',''))
+        self.assertEqual(self.client.get('/owner/control-center').status_code,200)
         second_response=second.get('/admin',follow_redirects=False)
         self.assertEqual(second_response.status_code,302)
         self.assertIn('/login',second_response.headers.get('Location',''))
@@ -364,9 +368,10 @@ class CampusSmokeTests(unittest.TestCase):
     def test_owner_lands_in_operations_console(self):
         response=self.register('owner_test','Propriétaire Test',owner=True)
         self.assertEqual(response.status_code,200)
-        self.assertEqual(response.request.path,'/admin')
+        self.assertEqual(response.request.path,'/owner/control-center')
         html=response.get_data(as_text=True)
-        self.assertIn('Surveillance en direct',html)
+        self.assertIn('Centre de commandement',html)
+        self.assertIn('RADAR CAMPUS',html)
         self.assertNotIn('Catalogue des cours',html)
         self.assertIn('header-logout-form',html)
         self.assertIn('Déconnexion',html)
@@ -439,11 +444,14 @@ class CampusSmokeTests(unittest.TestCase):
 
     def test_owner_dashboard_exposes_logout_and_all_permission_controls(self):
         self.register('owner_test','Propriétaire Test',owner=True)
-        html=self.client.get('/admin').get_data(as_text=True)
+        html=self.client.get('/owner/control-center').get_data(as_text=True)
         self.assertIn('header-logout-form',html)
-        self.assertIn('manage_competitions',html)
-        self.assertIn('manage_assignments',html)
-        self.assertIn('manage_resources',html)
+        self.assertIn('Centre de commandement',html)
+        self.assertIn('owner-surveillance',html)
+        advanced=self.client.get('/owner/advanced-console').get_data(as_text=True)
+        self.assertIn('manage_competitions',advanced)
+        self.assertIn('manage_assignments',advanced)
+        self.assertIn('manage_resources',advanced)
 
     def test_advanced_lab_pages_render(self):
         self.register('owner_test','Propriétaire Test',owner=True)
@@ -532,7 +540,25 @@ class CampusSmokeTests(unittest.TestCase):
         self.assertEqual(data['refresh_seconds'],5)
         users=next(item for item in data['actions'] if item['key']=='users')
         self.assertEqual(users['count'],1)
-        self.assertTrue(users['url'].startswith('/admin#inscriptions'))
+        self.assertTrue(users['url'].startswith('/owner/advanced-console#inscriptions'))
+
+    def test_owner_control_center_and_live_feed_are_owner_only_and_privacy_limited(self):
+        self.register('owner_test','Propriétaire Test',owner=True)
+        landing=self.client.get('/admin',follow_redirects=False)
+        self.assertEqual(landing.status_code,302)
+        self.assertIn('/owner/control-center',landing.headers.get('Location',''))
+        page=self.client.get('/owner/control-center')
+        self.assertEqual(page.status_code,200)
+        self.assertIn('Centre de commandement',page.get_data(as_text=True))
+        feed=self.client.get('/api/owner/live-feed')
+        self.assertEqual(feed.status_code,200)
+        data=feed.get_json()
+        self.assertIn('events',data)
+        self.assertIn('privacy_note',data)
+        for event in data['events']:
+            self.assertNotIn('details',event)
+            self.assertNotIn('ip_address',event)
+            self.assertNotIn('message_body',event)
 
     def test_owner_action_queue_includes_pending_course_access_requests(self):
         self.register('owner_test','Propriétaire Test',owner=True)
@@ -748,6 +774,9 @@ class CampusSmokeTests(unittest.TestCase):
         self.assertIn('Paramètres de Bot Campus',settings_html)
         self.assertIn('Validation technique automatique des médias du chat général',settings_html)
         self.assertIn('ne réalise pas d’analyse visuelle par IA',settings_html)
+        self.assertIn('chat_media_retention_minutes',settings_html)
+        self.assertIn('chat_message_retention_days',settings_html)
+        self.assertIn('Nettoyer maintenant',settings_html)
 
         queue=self.client.get('/api/admin/action-queue')
         self.assertEqual(queue.status_code,200)
@@ -785,6 +814,84 @@ class CampusSmokeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             campus.parse_assessment_questions('Question suffisamment détaillée | | explication',1)
 
+
+
+    def test_chat_media_retention_deletes_only_chat_media_and_keeps_course_files(self):
+        self.register('owner_test','Propriétaire Test',owner=True)
+        old_stamp=(datetime.now(timezone.utc)-timedelta(minutes=20)).isoformat(timespec='seconds')
+        chat_filename='test-chat-retention-'+os.urandom(4).hex()+'.png'
+        course_filename='test-course-retention-'+os.urandom(4).hex()+'.mp4'
+        chat_path=campus.UPLOADS/chat_filename
+        course_path=campus.UPLOADS/course_filename
+        chat_path.write_bytes(b'chat test')
+        course_path.write_bytes(b'course test')
+        try:
+            with campus.app.app_context():
+                c=campus.get_db()
+                owner=c.execute("SELECT id FROM users WHERE username='owner_test'").fetchone()
+                self.assertIsNotNone(owner)
+                message_id=c.execute('INSERT INTO community_messages(user_id,message,created_at) VALUES(?,?,?)',
+                                     (owner['id'],'Média partagé',old_stamp)).lastrowid
+                chat_asset_id=c.execute('''INSERT INTO shared_media_assets(uploader_id,context_type,context_id,original_name,stored_name,mime_type,size_bytes,status,created_at)
+                    VALUES(?,?,?,?,?,?,?,?,?)''',(owner['id'],'community_message',message_id,chat_filename,chat_filename,'image/png',9,'certified',old_stamp)).lastrowid
+                course_asset_id=c.execute('''INSERT INTO shared_media_assets(uploader_id,context_type,context_id,original_name,stored_name,mime_type,size_bytes,status,created_at)
+                    VALUES(?,?,?,?,?,?,?,?,?)''',(owner['id'],'course_video',999999,course_filename,course_filename,'video/mp4',12,'certified',old_stamp)).lastrowid
+                c.execute('UPDATE community_messages SET attachment_asset_id=? WHERE id=?',(chat_asset_id,message_id))
+                c.commit()
+                result=campus.cleanup_chat_retention(c)
+                c.commit()
+                campus._unlink_retained_chat_files(result['files_to_remove'], c)
+                msg=c.execute('SELECT message,attachment_asset_id FROM community_messages WHERE id=?',(message_id,)).fetchone()
+                self.assertIsNotNone(msg)
+                self.assertIn('expiré',msg['message'].lower())
+                self.assertIsNone(msg['attachment_asset_id'])
+                self.assertIsNone(c.execute('SELECT id FROM shared_media_assets WHERE id=?',(chat_asset_id,)).fetchone())
+                self.assertIsNotNone(c.execute('SELECT id FROM shared_media_assets WHERE id=?',(course_asset_id,)).fetchone())
+                self.assertIsNotNone(c.execute('SELECT id FROM users WHERE id=?',(owner['id'],)).fetchone())
+                self.assertEqual(result['media_deleted'],1)
+                self.assertFalse(chat_path.exists())
+                self.assertTrue(course_path.exists())
+        finally:
+            chat_path.unlink(missing_ok=True)
+            course_path.unlink(missing_ok=True)
+
+    def test_chat_text_retention_deletes_old_chat_messages_but_keeps_course_media(self):
+        self.register('owner_test','Propriétaire Test',owner=True)
+        old_stamp=(datetime.now(timezone.utc)-timedelta(days=3)).isoformat(timespec='seconds')
+        chat_filename='test-old-message-media-'+os.urandom(4).hex()+'.png'
+        course_filename='test-retained-course-'+os.urandom(4).hex()+'.mp4'
+        chat_path=campus.UPLOADS/chat_filename
+        course_path=campus.UPLOADS/course_filename
+        chat_path.write_bytes(b'old chat media')
+        course_path.write_bytes(b'keep course media')
+        try:
+            with campus.app.app_context():
+                c=campus.get_db()
+                owner=c.execute("SELECT id FROM users WHERE username='owner_test'").fetchone()
+                campus.set_setting(c,'chat_message_retention_days','1')
+                campus.set_setting(c,'chat_text_cleanup_enabled','1')
+                campus.set_setting(c,'chat_media_cleanup_enabled','0')
+                message_id=c.execute('INSERT INTO community_messages(user_id,message,created_at) VALUES(?,?,?)',
+                                     (owner['id'],'Ancien message à nettoyer',old_stamp)).lastrowid
+                chat_asset_id=c.execute('''INSERT INTO shared_media_assets(uploader_id,context_type,context_id,original_name,stored_name,mime_type,size_bytes,created_at)
+                    VALUES(?,?,?,?,?,?,?,?)''',(owner['id'],'community_message',message_id,chat_filename,chat_filename,'image/png',14,old_stamp)).lastrowid
+                course_asset_id=c.execute('''INSERT INTO shared_media_assets(uploader_id,context_type,context_id,original_name,stored_name,mime_type,size_bytes,created_at)
+                    VALUES(?,?,?,?,?,?,?,?,?)''',(owner['id'],'course_video',999998,course_filename,course_filename,'video/mp4',15,old_stamp)).lastrowid
+                c.execute('UPDATE community_messages SET attachment_asset_id=? WHERE id=?',(chat_asset_id,message_id))
+                c.commit()
+                result=campus.cleanup_chat_retention(c)
+                c.commit()
+                campus._unlink_retained_chat_files(result['files_to_remove'], c)
+                self.assertIsNone(c.execute('SELECT id FROM community_messages WHERE id=?',(message_id,)).fetchone())
+                self.assertIsNone(c.execute('SELECT id FROM shared_media_assets WHERE id=?',(chat_asset_id,)).fetchone())
+                self.assertIsNotNone(c.execute('SELECT id FROM shared_media_assets WHERE id=?',(course_asset_id,)).fetchone())
+                self.assertIsNotNone(c.execute('SELECT id FROM users WHERE id=?',(owner['id'],)).fetchone())
+                self.assertEqual(result['messages_deleted'],1)
+                self.assertFalse(chat_path.exists())
+                self.assertTrue(course_path.exists())
+        finally:
+            chat_path.unlink(missing_ok=True)
+            course_path.unlink(missing_ok=True)
 
 
 if __name__=='__main__': unittest.main()

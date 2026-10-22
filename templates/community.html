@@ -13,6 +13,7 @@
     <form method="post" action="{{ url_for('toggle_community') }}" class="chat-owner-control"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button class="button {{ 'danger-button' if chat_open else 'primary' }} small" type="submit">{{ 'Fermer le chat' if chat_open else 'Rouvrir le chat' }}</button></form>
     {% endif %}
   </header>
+  {% include '_live_call_panel.html' %}
   <div class="chat-list chat-timeline" id="community-chat-list" data-last-id="{{ messages[-1].id if messages else 0 }}" aria-label="Messages de la discussion" role="log" aria-live="polite" aria-relevant="additions text">
     {% for m in messages %}
     <article class="chat-message {% if m.user_id==current_user.id %}is-mine{% endif %}" data-message-id="{{ m.id }}">
@@ -78,4 +79,5 @@
  box.scrollTop=box.scrollHeight;setInterval(poll,2500);
 })();
 </script>
+{% include '_live_call_script.html' %}
 {% endblock %}
