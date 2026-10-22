@@ -1,7 +1,13 @@
-# Campus Numérique — version 1.5.2
+# Campus Numérique — version 1.5.4 (version de travail)
 
 Campus Numérique est une plateforme académique Flask destinée aux élèves, aux tuteurs et au propriétaire du campus. Cette livraison prépare les fonctionnalités commerciales tout en laissant le **mode commercial désactivé par défaut**.
 
+
+## Supervision professionnelle des appels (1.5.4 — version de travail)
+
+- Le centre propriétaire `/owner/surveillance` affiche les appels audio/vidéo en cours et propose une mosaïque de trois fenêtres maximum. Le propriétaire doit sélectionner un motif et rejoindre explicitement le flux en mode réception seule.
+- Le fait qu’un responsable rejoigne la supervision est annoncé aux participants, visible dans la liste des participants et journalisé. Aucun enregistrement audio/vidéo n’est créé. La console présente les événements de chat sous forme de métadonnées; elle n’affiche pas en continu le contenu des messages privés, qui reste accessible via les outils de modération appropriés.
+- Les connexions de supervision utilisent la signalisation WebRTC existante. Certains réseaux mobiles / pare-feu peuvent nécessiter un serveur TURN, qui n’est pas inclus dans cette version.
 
 ## Rétention des chats et de leurs médias
 

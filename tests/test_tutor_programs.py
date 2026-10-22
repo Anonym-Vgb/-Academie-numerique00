@@ -127,6 +127,13 @@ class TutorProgramTests(unittest.TestCase):
         self.assertEqual([r["author_role"] for r in history], ["teacher", "learner"])
         self.assertEqual(json.loads(history[-1]["terms_json"])["sessions_per_week"], 3)
 
+    def test_session_pedagogy_check_selects_duration_used_for_presence_threshold(self):
+        checks_start = SOURCE.index("def session_pedagogy_check(c, session_id):")
+        checks_end = SOURCE.index("def session_preparation_check(c, session_id):", checks_start)
+        checks = SOURCE[checks_start:checks_end]
+        self.assertIn("SELECT tutor_id,student_id,lesson_started_at,duration_hours FROM tutor_sessions WHERE id=?", checks)
+        self.assertIn("row['duration_hours']", checks)
+
     def test_owner_controls_payout_and_both_confirmations_are_required(self):
         start = SOURCE.index("@app.route('/owner/commerce/sessions/<int:session_id>'")
         end = SOURCE.index("@app.route('/teacher/courses/", start)

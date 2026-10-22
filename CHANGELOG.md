@@ -1,3 +1,29 @@
+# 1.5.4 — Supervision professionnelle visible des appels en direct (version de travail)
+
+- Nouvelle console propriétaire de supervision en direct : liste actualisée des appels audio/vidéo actifs, mosaïque multi-appels jusqu’à trois fenêtres, mise au premier plan, retrait indépendant et journal opérationnel de métadonnées.
+- Le propriétaire rejoint explicitement un appel en mode réception seule. Le motif de supervision est requis, la présence du propriétaire apparaît aux participants, une notification est envoyée et chaque début/fin de supervision est journalisé. Aucun flux audio/vidéo n’est enregistré.
+- Les participants voient le statut « Supervision visible » dans le roster et le texte des appels précise qu’un responsable peut rejoindre explicitement un appel. La page de supervision n’affiche pas le contenu des messages privés ; les contenus signalés restent accessibles dans les outils de modération dédiés.
+- Ajout d’un contrôle serveur à trois appels supervisés simultanément maximum pour préserver le débit et les ressources ; le propriétaire peut ajouter une autre fenêtre ou quitter une surveillance sans raccrocher l’appel d’origine.
+- Les appels se terminent toujours si aucun participant normal ne reste connecté : la présence du seul superviseur ne maintient pas artificiellement la session active.
+- Ajout de tests hors ligne dédiés au journal de supervision, à l’exclusion du superviseur du comptage des participants actifs et à la divulgation de la politique de supervision.
+- Vérifications disponibles : compilation Python ; analyse Jinja de tous les gabarits ; syntaxe JavaScript de la mosaïque ; tests hors ligne ciblés et régression de l’adaptateur de base de données.
+- Limite : la connexion WebRTC entre plusieurs vrais navigateurs n’a pas pu être testée dans cet environnement ; après publication, tester sur deux comptes et vérifier que la notification et le badge de supervision s’affichent. Certains réseaux peuvent exiger un serveur TURN.
+
+---
+
+# 1.5.3 — Stabilisation des sessions, commerce et gouvernance propriétaire (version de travail)
+
+- Renforcement du centre de commandement propriétaire : tableau de gouvernance pour suspendre/réactiver un compte, geler/dégeler son portefeuille et archiver/restaurer un compte avec motif obligatoire et journal d’audit. L’archivage est réversible et conserve les références comptables ; aucune suppression physique ne détruit les historiques de transactions.
+- Ajout du gel temporaire de paiements entrants, de retraits et de sessions de tutorat, avec motif, responsable, dates de blocage/libération et journalisation. Les contrôles serveur empêchent le traitement de certaines opérations tant que le gel est actif.
+- Ajout de contrôles de solde côté serveur pour les principaux parcours de dépense lorsque le portefeuille est gelé. Les remboursements entrants ne sont pas empêchés par le gel.
+- Ajout d’un diagnostic propriétaire en lecture seule couvrant les structures principales des sessions, des rapports pédagogiques, des évaluations/devoirs, des programmes mensuels, du marché du tutorat, des paiements, des retraits, du grand livre, des salons privés et des appels.
+- Ajout d’une page d’erreur 500 avec référence de support non sensible ; le traceback complet reste uniquement dans les journaux serveur pour permettre de diagnostiquer sans exposer de détails techniques aux utilisateurs.
+- Ajout d’un assistant de navigation contextuel selon le rôle pour guider les utilisateurs vers les fonctions pertinentes.
+- Vérifications locales : compilation Python ; 26 tests hors ligne couvrant l’adaptateur SQL, la gouvernance, les contrôles de schéma, le marché et les programmes de tutorat ; 94 gabarits HTML/Jinja analysés sans erreur ; tous les SQL du diagnostic exécutés sur un schéma SQLite de test après simulation des migrations additives.
+- Limite importante : les tests d’intégration Flask n’ont pas été exécutés, car Flask n’est pas installé dans l’environnement de préparation. La cause précise du message HTTP 500 sur « Sessions » et « Commercial » n’est pas encore confirmée sans le traceback des journaux Render ; utiliser « Diagnostic système » après déploiement, puis relever l’erreur correspondante dans les logs si un écran échoue encore.
+
+---
+
 # 1.5.2 — Marché du tutorat, offres étudiantes et sessions payantes (version de travail)
 
 - Correction du contact direct depuis l’annuaire des tuteurs et les offres : les élèves peuvent ouvrir la conversation privée avec le tuteur choisi. Les tuteurs peuvent également contacter l’élève qui a publié une demande.

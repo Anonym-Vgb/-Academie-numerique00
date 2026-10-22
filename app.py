@@ -141,7 +141,13 @@ def init_db():
       display_name TEXT NOT NULL, password_hash TEXT NOT NULL,
       requested_role TEXT NOT NULL DEFAULT 'learner', role TEXT NOT NULL DEFAULT 'learner',
       status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected','suspended')),
-      created_at TEXT NOT NULL, approved_at TEXT, last_login_at TEXT, onboarding_completed_at TEXT, token_balance INTEGER NOT NULL DEFAULT 0 CHECK(token_balance>=0));
+      created_at TEXT NOT NULL, approved_at TEXT, last_login_at TEXT, onboarding_completed_at TEXT,
+      token_balance INTEGER NOT NULL DEFAULT 0 CHECK(token_balance>=0),
+      wallet_frozen INTEGER NOT NULL DEFAULT 0 CHECK(wallet_frozen IN (0,1)), wallet_frozen_reason TEXT NOT NULL DEFAULT '',
+      wallet_frozen_at TEXT DEFAULT '', wallet_frozen_by INTEGER,
+      account_archived INTEGER NOT NULL DEFAULT 0 CHECK(account_archived IN (0,1)),
+      account_archived_at TEXT DEFAULT '', account_archived_by INTEGER, account_archived_reason TEXT NOT NULL DEFAULT '',
+      account_archived_previous_status TEXT NOT NULL DEFAULT '');
     CREATE TABLE IF NOT EXISTS login_sessions(
       user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
       session_id TEXT NOT NULL, started_at REAL NOT NULL, last_activity_at REAL NOT NULL DEFAULT 0);
@@ -498,6 +504,12 @@ def init_db():
       sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       signal_type TEXT NOT NULL CHECK(signal_type IN ('offer','answer','candidate')), payload_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_live_call_signals_target ON live_call_signals(call_id,recipient_id,id);
+    CREATE TABLE IF NOT EXISTS live_call_supervision(
+      id INTEGER PRIMARY KEY, call_id INTEGER NOT NULL REFERENCES live_calls(id) ON DELETE CASCADE,
+      supervisor_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','ended')),
+      reason TEXT NOT NULL DEFAULT '', joined_at TEXT NOT NULL, ended_at TEXT NOT NULL DEFAULT '');
+    CREATE INDEX IF NOT EXISTS idx_live_call_supervision_active ON live_call_supervision(call_id,status,supervisor_id);
     """)
     # Session governance, attendance telemetry and monthly tutoring agreements.
     # Media (audio/video) is never stored here; only small operational records are retained.
@@ -569,6 +581,20 @@ def init_db():
     CREATE INDEX IF NOT EXISTS idx_tutor_monthly_subscriptions_tutor ON tutor_monthly_subscriptions(tutor_id,status,period_end);
     """)
 
+    # Owner governance: keep the financial ledger intact while placing reversible holds.
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS owner_transaction_controls(
+      id INTEGER PRIMARY KEY, entity_type TEXT NOT NULL CHECK(entity_type IN ('token_payment','cashout','tutor_session')),
+      entity_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'held' CHECK(status IN ('held','released')),
+      reason TEXT NOT NULL DEFAULT '', created_by INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL,
+      released_by INTEGER REFERENCES users(id), released_at TEXT DEFAULT '', UNIQUE(entity_type,entity_id));
+    CREATE INDEX IF NOT EXISTS idx_owner_transaction_controls_status ON owner_transaction_controls(status,entity_type,created_at DESC);
+    CREATE TABLE IF NOT EXISTS owner_governance_audit(
+      id INTEGER PRIMARY KEY, actor_id INTEGER NOT NULL REFERENCES users(id), target_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      action TEXT NOT NULL, object_type TEXT NOT NULL DEFAULT '', object_id INTEGER, reason TEXT NOT NULL DEFAULT '',
+      details_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_owner_governance_audit_created ON owner_governance_audit(created_at DESC);
+    """)
     # Enforce case-insensitive usernames on PostgreSQL too (registration normalizes to lowercase).
     conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_casefold ON users(LOWER(username))')
     conn.executemany('INSERT OR IGNORE INTO app_settings(key,value) VALUES(?,?)', [
@@ -589,6 +615,16 @@ def init_db():
     user_columns={row[1] for row in conn.execute('PRAGMA table_info(users)').fetchall()}
     if 'onboarding_completed_at' not in user_columns:
         conn.execute('ALTER TABLE users ADD COLUMN onboarding_completed_at TEXT')
+    user_columns={row[1] for row in conn.execute('PRAGMA table_info(users)').fetchall()}
+    for col,definition in {
+        'wallet_frozen': "INTEGER NOT NULL DEFAULT 0", 'wallet_frozen_reason': "TEXT NOT NULL DEFAULT ''",
+        'wallet_frozen_at': "TEXT DEFAULT ''", 'wallet_frozen_by': 'INTEGER',
+        'account_archived': "INTEGER NOT NULL DEFAULT 0", 'account_archived_at': "TEXT DEFAULT ''",
+        'account_archived_by': 'INTEGER', 'account_archived_reason': "TEXT NOT NULL DEFAULT ''",
+        'account_archived_previous_status': "TEXT NOT NULL DEFAULT ''",
+    }.items():
+        if col not in user_columns:
+            conn.execute(f'ALTER TABLE users ADD COLUMN {col} {definition}')
     notification_columns={row[1] for row in conn.execute('PRAGMA table_info(notifications)').fetchall()}
     if 'event_key' not in notification_columns:
         conn.execute("ALTER TABLE notifications ADD COLUMN event_key TEXT NOT NULL DEFAULT ''")
@@ -1153,6 +1189,24 @@ def admin_has_permission(permission, user=None):
     return bool(row and row['enabled'])
 
 app.jinja_env.globals['admin_has_permission'] = admin_has_permission
+@app.errorhandler(500)
+def campus_internal_server_error(error):
+    """Render a useful non-sensitive error page and log a reference for diagnosis."""
+    ref=secrets.token_hex(6)
+    original=getattr(error,'original_exception',None)
+    if original is not None:
+        app.logger.error('Campus error ref=%s method=%s path=%s user_id=%s',ref,request.method,request.path,getattr(getattr(g,'user',None),'__getitem__',lambda _:None)('id') if getattr(g,'user',None) else None,exc_info=(type(original),original,original.__traceback__))
+    else:
+        app.logger.error('Campus error ref=%s method=%s path=%s',ref,request.method,request.path,exc_info=True)
+    if request.accept_mimetypes.best=='application/json' or request.is_json:
+        response=jsonify({'ok':False,'error':'Une erreur interne est survenue.','reference':ref})
+        response.status_code=500
+        response.headers['Cache-Control']='no-store'
+        return response
+    try: return render_template('error_500.html',reference=ref),500
+    except Exception: return make_response(f'Une erreur interne est survenue. Référence : {ref}',500)
+
+
 @app.before_request
 def require_private_site_access():
     """Optional outer password gate for a private test deployment."""
@@ -1434,6 +1488,29 @@ def set_setting(c, key, value):
     c.execute('INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(str(key),str(value)))
 
 
+def wallet_restriction(c, user_id):
+    """Return a user-safe explanation when the wallet cannot initiate a new debit."""
+    row=c.execute('SELECT wallet_frozen,wallet_frozen_reason,account_archived FROM users WHERE id=?',(user_id,)).fetchone()
+    if not row: return 'Le compte est introuvable.'
+    if int(row['account_archived'] or 0): return 'Ce compte est archivé. Les opérations sortantes sont désactivées.'
+    if int(row['wallet_frozen'] or 0):
+        reason=(row['wallet_frozen_reason'] or '').strip()
+        return 'Le portefeuille est temporairement gelé par le propriétaire.' + (f' Motif : {reason}' if reason else '')
+    return ''
+
+
+def owner_audit(c, action, target_user_id=None, object_type='', object_id=None, reason='', details=None):
+    payload=json.dumps(details or {},ensure_ascii=False,default=str)
+    c.execute('INSERT INTO owner_governance_audit(actor_id,target_user_id,action,object_type,object_id,reason,details_json,created_at) VALUES(?,?,?,?,?,?,?,?)',
+      (g.user['id'],target_user_id,action[:80],object_type[:50],object_id,(reason or '')[:700],payload,now()))
+    log_action('owner_'+action,object_type,object_id,(reason or '')[:300])
+
+
+def transaction_is_held(c, entity_type, entity_id):
+    row=c.execute("SELECT 1 FROM owner_transaction_controls WHERE entity_type=? AND entity_id=? AND status='held'",(entity_type,int(entity_id))).fetchone()
+    return bool(row)
+
+
 # Chat attachments are the only shared assets with timed deletion. Course media,
 # group documents and workspace files are intentionally outside this allowlist.
 CHAT_MEDIA_CONTEXTS = {
@@ -1707,7 +1784,7 @@ def _utc_dt(value):
 def session_pedagogy_check(c, session_id):
     """Return objective requirements blocking an owner's tutor payout."""
     missing=[]
-    row=c.execute('SELECT tutor_id,student_id,lesson_started_at FROM tutor_sessions WHERE id=?',(session_id,)).fetchone()
+    row=c.execute('SELECT tutor_id,student_id,lesson_started_at,duration_hours FROM tutor_sessions WHERE id=?',(session_id,)).fetchone()
     if not row:
         return ['Séance introuvable.']
     lesson=c.execute('SELECT title,objectives,content FROM tutor_session_lessons WHERE session_id=?',(session_id,)).fetchone()
@@ -2301,6 +2378,10 @@ def edit_course(course_id):
                     flash(f'Il faut {submission_cost} jetons pour soumettre ce cours. Ton solde est de {balance}. Demande une attribution de jetons au propriétaire.', 'warning')
                     return redirect(url_for('token_requests'))
                 if g.user['role'] not in ('owner','admin') and submission_cost:
+                    if submission_cost>0:
+                        restriction=wallet_restriction(c,g.user['id'])
+                        if restriction:
+                            c.rollback(); flash(restriction,'danger'); return redirect(url_for('wallet'))
                     c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=?',(submission_cost,g.user['id']))
                     c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',
                         (g.user['id'],-submission_cost,'course_submission_fee_'+secrets.token_hex(4),'course',course_id,now()))
@@ -2941,6 +3022,10 @@ def redeem_course(course_id):
         if balance<course['token_cost']:
             c.rollback(); flash('Tu ne possèdes pas assez de jetons.', 'warning'); return redirect(url_for('tokens'))
         c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(g.user['id'],-course['token_cost'],'course_redemption','course',course_id,now()))
+        if int(course['token_cost'] or 0)>0:
+            restriction=wallet_restriction(c,g.user['id'])
+            if restriction:
+                c.rollback(); flash(restriction,'danger'); return redirect(url_for('wallet'))
         c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=?',(course['token_cost'],g.user['id']))
         c.execute('INSERT INTO enrollments(user_id,course_id,source,created_at) VALUES(?,?,?,?)',(g.user['id'],course_id,'tokens',now()))
         log_action('course_redeemed_with_tokens','course',course_id,course['title']); c.commit(); flash('Cours débloqué avec tes jetons.', 'success')
@@ -4387,6 +4472,10 @@ def buy_perk(perk_code):
         ref=c.execute('SELECT COALESCE(MAX(id),0)+1 FROM owned_perks').fetchone()[0]
         if cost>0:
             c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(g.user['id'],-cost,'perk_purchase','perk',ref,now()))
+            if cost>0:
+                restriction=wallet_restriction(c,g.user['id'])
+                if restriction:
+                    c.rollback(); flash(restriction,'danger'); return redirect(url_for('wallet'))
             c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=?',(cost,g.user['id']))
         log_action('symbolic_perk_purchased','perk',ref,perk_code); c.commit(); flash('Avantage symbolique débloqué.','success')
     except sqlite3.IntegrityError:
@@ -5508,6 +5597,165 @@ def admin_action_queue():
     return jsonify({'actions':actions,'total':sum(a['count'] for a in actions),'generated_at':now(),'refresh_seconds':5})
 
 
+@app.route('/owner/governance')
+@roles_required('owner')
+def owner_governance():
+    c=get_db(); query=request.args.get('q','').strip()[:80]; pattern='%'+query+'%'
+    users=c.execute("""SELECT id,username,display_name,role,status,token_balance,wallet_frozen,wallet_frozen_reason,
+        account_archived,account_archived_reason,created_at,last_login_at FROM users
+        WHERE role<>'owner' AND (?='' OR username LIKE ? OR display_name LIKE ?)
+        ORDER BY account_archived DESC,wallet_frozen DESC,CASE status WHEN 'pending' THEN 0 WHEN 'suspended' THEN 1 WHEN 'approved' THEN 2 ELSE 3 END,id DESC LIMIT 100""",(query,pattern,pattern)).fetchall()
+    frozen_count=int(c.execute('SELECT COUNT(*) FROM users WHERE wallet_frozen=1').fetchone()[0])
+    suspended_count=int(c.execute("SELECT COUNT(*) FROM users WHERE status='suspended' AND role<>'owner'").fetchone()[0])
+    payments=c.execute("""SELECT p.id,p.user_id,p.status,p.amount_fcfa,p.requested_tokens,p.created_at,u.display_name,u.username
+      FROM token_payment_requests p JOIN users u ON u.id=p.user_id WHERE p.status IN ('awaiting_proof','pending_review') ORDER BY p.created_at LIMIT 40""").fetchall()
+    cashouts=c.execute("""SELECT x.id,x.user_id,x.status,x.net_fcfa,x.tokens,x.created_at,u.display_name,u.username
+      FROM cashout_requests x JOIN users u ON u.id=x.user_id WHERE x.status='pending' ORDER BY x.created_at LIMIT 40""").fetchall()
+    sessions=c.execute("""SELECT s.id,s.student_id,s.tutor_id,s.status,s.price_tokens,s.escrow_tokens,s.created_at,
+      st.display_name AS student_name,tt.display_name AS tutor_name FROM tutor_sessions s
+      JOIN users st ON st.id=s.student_id JOIN users tt ON tt.id=s.tutor_id
+      WHERE s.status IN ('requested','in_progress','awaiting_confirmation','disputed') ORDER BY s.created_at LIMIT 40""").fetchall()
+    holds={}
+    for h in c.execute("SELECT entity_type,entity_id,status,reason,created_at FROM owner_transaction_controls ORDER BY created_at DESC LIMIT 400").fetchall():
+        holds[(h['entity_type'],int(h['entity_id']))]=dict(h)
+    audit=c.execute("""SELECT a.*,u.display_name AS actor_name,t.display_name AS target_name FROM owner_governance_audit a
+      JOIN users u ON u.id=a.actor_id LEFT JOIN users t ON t.id=a.target_user_id ORDER BY a.id DESC LIMIT 40""").fetchall()
+    return render_template('owner_governance.html',query=query,users=users,frozen_count=frozen_count,suspended_count=suspended_count,payments=payments,cashouts=cashouts,sessions=sessions,holds=holds,audit=audit)
+
+
+@app.route('/owner/governance/users/<int:user_id>', methods=['POST'])
+@roles_required('owner')
+def owner_governance_user_action(user_id):
+    c=get_db(); action=request.form.get('action','').strip(); reason=request.form.get('reason','').strip()[:700]
+    if action not in {'suspend','reactivate','freeze_wallet','unfreeze_wallet','archive_account','restore_account'}: abort(400)
+    if len(reason)<4:
+        flash('Indique un motif précis (4 caractères minimum) pour auditer la décision.','danger')
+        return redirect(url_for('owner_governance')+f'#user-{user_id}')
+    try:
+        c.execute('BEGIN IMMEDIATE')
+        row=c.execute('SELECT id,role,status,account_archived,wallet_frozen FROM users WHERE id=?',(user_id,)).fetchone()
+        if not row: c.rollback(); abort(404)
+        if row['role']=='owner' or int(row['id'])==int(g.user['id']):
+            c.rollback(); flash('Le compte propriétaire ne peut pas être suspendu depuis cette interface.','danger')
+            return redirect(url_for('owner_governance')+f'#user-{user_id}')
+        stamp=now()
+        if action=='suspend':
+            c.execute("UPDATE users SET status='suspended' WHERE id=?",(user_id,)); c.execute('DELETE FROM login_sessions WHERE user_id=?',(user_id,))
+        elif action=='reactivate':
+            if int(row['account_archived'] or 0):
+                c.rollback(); flash('Ce compte est archivé. Utilise « Restaurer le compte » après vérification.','warning')
+                return redirect(url_for('owner_governance')+f'#user-{user_id}')
+            c.execute("UPDATE users SET status='approved' WHERE id=? AND status='suspended'",(user_id,))
+        elif action=='freeze_wallet':
+            c.execute('UPDATE users SET wallet_frozen=1,wallet_frozen_reason=?,wallet_frozen_at=?,wallet_frozen_by=? WHERE id=?',(reason,stamp,g.user['id'],user_id))
+        elif action=='unfreeze_wallet':
+            c.execute("UPDATE users SET wallet_frozen=0,wallet_frozen_reason='',wallet_frozen_at='',wallet_frozen_by=NULL WHERE id=?",(user_id,))
+        elif action=='archive_account':
+            c.execute("UPDATE users SET account_archived=1,account_archived_at=?,account_archived_by=?,account_archived_reason=?,account_archived_previous_status=status,status='suspended' WHERE id=?",(stamp,g.user['id'],reason,user_id))
+            c.execute('DELETE FROM login_sessions WHERE user_id=?',(user_id,))
+        elif action=='restore_account':
+            previous=c.execute('SELECT account_archived_previous_status FROM users WHERE id=?',(user_id,)).fetchone()
+            prior_status=(previous['account_archived_previous_status'] or 'approved') if previous else 'approved'
+            if prior_status not in ('approved','pending','rejected','suspended'): prior_status='approved'
+            c.execute("UPDATE users SET account_archived=0,account_archived_at='',account_archived_by=NULL,account_archived_reason='',account_archived_previous_status='',status=? WHERE id=?",(prior_status,user_id))
+        owner_audit(c,action,user_id,'user',user_id,reason,{'previous_status':row['status'],'previous_wallet_frozen':row['wallet_frozen'],'previous_archived':row['account_archived']})
+        notifications={
+          'suspend':('Compte suspendu','Le propriétaire a suspendu ton compte.'),
+          'reactivate':('Compte réactivé','Le propriétaire a réactivé ton compte.'),
+          'freeze_wallet':('Portefeuille gelé','Ton portefeuille a été temporairement gelé.'),
+          'unfreeze_wallet':('Portefeuille débloqué','Ton portefeuille est de nouveau disponible.'),
+          'archive_account':('Compte archivé','Ton compte a été archivé et son accès suspendu.'),
+          'restore_account':('Compte restauré','Ton compte a été restauré.')}
+        title,body=notifications[action]
+        create_notification(c,user_id,'owner_account_control',title,body+(f' Motif : {reason}' if reason else ''),url_for('wallet'),f'owner-account-control:{user_id}:{action}:{stamp}')
+        c.commit(); flash('Action de gouvernance enregistrée dans le journal.','success')
+    except sqlite3.Error:
+        c.rollback(); app.logger.exception('Gouvernance compte échouée user_id=%s action=%s',user_id,action)
+        flash('Action impossible. Consulte le diagnostic système et les journaux Render.','danger')
+    return redirect(url_for('owner_governance')+f'#user-{user_id}')
+
+
+@app.route('/owner/governance/transactions', methods=['POST'])
+@roles_required('owner')
+def owner_governance_transaction_action():
+    c=get_db(); entity_type=request.form.get('entity_type','').strip(); action=request.form.get('action','hold').strip(); reason=request.form.get('reason','').strip()[:700]
+    try: entity_id=int(request.form.get('entity_id','0'))
+    except (TypeError,ValueError): abort(400)
+    if entity_type not in {'token_payment','cashout','tutor_session'} or action not in {'hold','release'} or entity_id<1: abort(400)
+    if len(reason)<4:
+        flash('Un motif est obligatoire pour bloquer ou libérer une transaction.','danger'); return redirect(url_for('owner_governance')+'#transactions')
+    table={'token_payment':'token_payment_requests','cashout':'cashout_requests','tutor_session':'tutor_sessions'}[entity_type]
+    try:
+        c.execute('BEGIN IMMEDIATE')
+        found=c.execute(f'SELECT id,status FROM {table} WHERE id=?',(entity_id,)).fetchone()
+        if not found: c.rollback(); abort(404)
+        if action=='hold':
+            active={'token_payment':('awaiting_proof','pending_review'),'cashout':('pending',),'tutor_session':('requested','in_progress','awaiting_confirmation','disputed')}[entity_type]
+            if found['status'] not in active:
+                c.rollback(); flash('Cette transaction est déjà terminée et ne peut pas être bloquée.','warning'); return redirect(url_for('owner_governance')+'#transactions')
+            c.execute("""INSERT INTO owner_transaction_controls(entity_type,entity_id,status,reason,created_by,created_at)
+              VALUES(?,?,'held',?,?,?) ON CONFLICT(entity_type,entity_id) DO UPDATE SET status='held',reason=excluded.reason,created_by=excluded.created_by,created_at=excluded.created_at,released_by=NULL,released_at=''""",(entity_type,entity_id,reason,g.user['id'],now()))
+            owner_audit(c,'transaction_held',None,entity_type,entity_id,reason,{'status':found['status']})
+        else:
+            changed=c.execute("UPDATE owner_transaction_controls SET status='released',released_by=?,released_at=?,reason=? WHERE entity_type=? AND entity_id=? AND status='held'",(g.user['id'],now(),reason,entity_type,entity_id))
+            if changed.rowcount!=1:
+                c.rollback(); flash('Aucun blocage actif ne correspond à cette transaction.','warning'); return redirect(url_for('owner_governance')+'#transactions')
+            owner_audit(c,'transaction_hold_released',None,entity_type,entity_id,reason,{'status':found['status']})
+        c.commit(); flash('Contrôle de transaction enregistré.','success')
+    except sqlite3.Error:
+        c.rollback(); app.logger.exception('Contrôle transaction échoué entity=%s id=%s action=%s',entity_type,entity_id,action)
+        flash('Impossible de modifier ce contrôle.','danger')
+    return redirect(url_for('owner_governance')+'#transactions')
+
+
+@app.route('/owner/system-check')
+@roles_required('owner')
+def owner_system_check():
+    """Read-only diagnostic for common causes of Sessions/Commercial 500s."""
+    c=get_db(); checks=[]
+    required=[
+      ('Comptes et portefeuilles','SELECT wallet_frozen,account_archived,account_archived_previous_status FROM users LIMIT 0'),
+      ('Sessions — structure et horaire','SELECT id,student_id,tutor_id,status,scheduled_start_at,lesson_started_at,lesson_ends_at,student_room_expires_at,pedagogical_stage,subscription_id FROM tutor_sessions LIMIT 0'),
+      ('Sessions — confirmations et séquestre','SELECT student_end_at,tutor_end_at,student_confirm,tutor_confirm,escrow_tokens,owner_decision,owner_note FROM tutor_sessions LIMIT 0'),
+      ('Sessions — journal et messages','SELECT session_id,author_id,entry_type,created_at FROM tutor_session_journal LIMIT 0'),
+      ('Sessions — préparation pédagogique','SELECT session_id,kind,slot_no,questions_json,status FROM tutor_session_assessment_items LIMIT 0'),
+      ('Sessions — réponses pédagogiques','SELECT item_id,student_id,answers_json,submitted_at FROM tutor_session_assessment_item_submissions LIMIT 0'),
+      ('Sessions — rapports','SELECT session_id,summary,details_json,owner_status,pedagogical_compliant FROM tutor_session_reports LIMIT 0'),
+      ('Sessions — présence','SELECT session_id,user_id,first_seen_at,last_seen_at,last_page,last_visible,visible_seconds FROM tutor_session_presence LIMIT 0'),
+      ('Sessions — médias','SELECT message_id,uploader_id,stored_name,mime_type,status FROM tutor_session_media LIMIT 0'),
+      ('Programmes mensuels','SELECT id,student_id,tutor_id,status,monthly_escrow_tokens,term_end_date FROM tutor_monthly_subscriptions LIMIT 0'),
+      ('Marché — demandes élèves','SELECT id,student_id,subject,status,selected_application_id,selected_session_id FROM student_tutor_requests LIMIT 0'),
+      ('Marché — candidatures tuteurs','SELECT id,request_id,tutor_id,status,proposed_price_tokens,duration_hours,session_mode FROM tutor_request_applications LIMIT 0'),
+      ('Abonnements — offres négociées','SELECT id,request_id,tutor_id,status,monthly_price_tokens,last_proposer_role FROM tutor_subscription_applications LIMIT 0'),
+      ('Abonnements — historique des négociations','SELECT application_id,author_id,author_role,terms_json,created_at FROM tutor_subscription_negotiation_history LIMIT 0'),
+      ('Contrôles de transactions','SELECT entity_type,entity_id,status,reason,created_by FROM owner_transaction_controls LIMIT 0'),
+      ('Journal de gouvernance','SELECT actor_id,action,object_type,created_at FROM owner_governance_audit LIMIT 0'),
+      ('Paiements entrants','SELECT id,user_id,status,proof_stored,external_payment_verified,reviewed_by FROM token_payment_requests LIMIT 0'),
+      ('Retraits des tuteurs','SELECT id,user_id,tokens,net_fcfa,status,reviewed_by FROM cashout_requests LIMIT 0'),
+      ('Grand livre de la plateforme','SELECT event_key,event_type,reference_type,reference_id,tokens_delta,fcfa_delta,created_at FROM platform_ledger LIMIT 0'),
+      ('Demandes d’accès aux cours','SELECT id,student_id,status,requested_count FROM course_access_requests LIMIT 0'),
+      ('Documents privés des tuteurs','SELECT tutor_id,status,submitted_at,reviewed_by FROM tutor_private_documents LIMIT 0'),
+      ('Salons privés','SELECT id,tutor_id,status,tutor_session_id FROM tutor_workspaces LIMIT 0'),
+      ('Appels audio/vidéo','SELECT id,context_type,context_id,status,created_at,ended_at,duration_seconds FROM live_calls LIMIT 0'),
+      ('Participants aux appels','SELECT call_id,user_id,status,joined_at,left_at,duration_seconds FROM live_call_participants LIMIT 0'),
+      ('Journal de supervision des appels','SELECT call_id,supervisor_id,status,reason,joined_at,ended_at FROM live_call_supervision LIMIT 0'),
+    ]
+    for label,sql in required:
+        try:
+            c.execute(sql).fetchall()
+            checks.append({'label':label,'ok':True,'detail':'Structure accessible'})
+        except sqlite3.Error as exc:
+            # The owner sees the precise failing module/column, not credentials.
+            checks.append({'label':label,'ok':False,'detail':f'{type(exc).__name__}: {str(exc)[:200]}'})
+    try:
+        c.execute('SELECT 1').fetchone(); connection_ok=True; connection_detail='Connexion DB active'
+    except sqlite3.Error as exc:
+        connection_ok=False; connection_detail=f'{type(exc).__name__}: {str(exc)[:200]}'
+    return render_template('owner_system_check.html',checks=checks,connection_ok=connection_ok,
+        connection_detail=connection_detail,database_mode='PostgreSQL (DATABASE_URL)' if using_postgres() else 'SQLite (local)',
+        generated_at=now(),failed=sum(not x['ok'] for x in checks))
+
+
 @app.route('/owner/control-center')
 @roles_required('owner')
 def owner_control_center():
@@ -5562,7 +5810,8 @@ def owner_live_feed():
         'shared_media_reviewed': 'Certification média traitée', 'bot_media_technical_validation': 'Bot Campus : média contrôlé',
         'bot_settings_updated': 'Paramètres du bot modifiés', 'chat_retention_cleanup': 'Nettoyage automatique des chats',
         'chat_retention_cleanup_manual': 'Nettoyage manuel des chats', 'live_call_created': 'Appel audio/vidéo lancé',
-        'live_call_ended': 'Appel audio/vidéo terminé', 'moderation_report_created': 'Nouveau signalement reçu',
+        'live_call_ended': 'Appel audio/vidéo terminé', 'owner_call_supervision_started': 'Supervision propriétaire démarrée',
+        'owner_call_supervision_ended': 'Supervision propriétaire terminée', 'moderation_report_created': 'Nouveau signalement reçu',
         'direct_message_reported': 'Message signalé pour examen', 'tutor_profile_submitted': 'Profil tuteur soumis',
         'tutor_session_requested': 'Séance de tutorat demandée', 'page_area_changed': 'Activité de navigation',
     }
@@ -5615,6 +5864,122 @@ def owner_live_feed():
                     'zones': [{'label': k, 'count': v} for k, v in list(zone_counts.items())[:4]],
                     'events': events, 'refresh_seconds': 5,
                     'privacy_note': 'Journal opérationnel uniquement : aucun contenu de message, audio ou vidéo n’est affiché.'})
+
+
+@app.route('/owner/surveillance')
+@roles_required('owner')
+def owner_live_surveillance():
+    return render_template('owner_live_surveillance.html')
+
+
+def _owner_live_call_summary(c, row, viewer_id):
+    call = _live_call_refresh(c, int(row['id']), touched_user_id=None)
+    if not call or call['status'] not in ('ringing', 'active'):
+        return None
+    item = _live_call_dict(c, call, viewer_id)
+    ctx = str(call['context_type'] or '')
+    if ctx == 'community':
+        title = 'Chat général'
+    elif ctx == 'direct':
+        title = 'Conversation individuelle'
+    elif ctx == 'workspace':
+        workspace = c.execute('SELECT name FROM tutor_workspaces WHERE id=?', (call['context_id'],)).fetchone()
+        title = str(workspace['name'] if workspace else 'Salon de travail')
+    elif ctx == 'tutor_session':
+        session_row = c.execute('SELECT subject FROM tutor_sessions WHERE id=?', (call['context_id'],)).fetchone()
+        title = 'Séance synchronisée' + (f' · {session_row["subject"]}' if session_row else '')
+    else:
+        title = 'Appel professionnel'
+    item['context_title'] = title
+    item['joined_count'] = sum(1 for p in item.get('participants', []) if p.get('status') == 'joined' and not p.get('is_supervisor'))
+    item['supervised_by_owner'] = any(p.get('is_supervisor') and int(p.get('user_id', 0)) == int(viewer_id) and p.get('status') == 'joined' for p in item.get('participants', []))
+    return item
+
+
+@app.route('/api/owner/surveillance/calls')
+@roles_required('owner')
+def owner_surveillance_calls_api():
+    c = get_db()
+    rows = c.execute("SELECT * FROM live_calls WHERE status IN ('ringing','active') ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END,id DESC LIMIT 40").fetchall()
+    calls = []
+    for row in rows:
+        item = _owner_live_call_summary(c, row, int(g.user['id']))
+        if item:
+            calls.append(item)
+    c.commit()
+    return jsonify({'ok': True, 'generated_at': now(), 'calls': calls, 'max_monitors': 3,
+                    'privacy_note': 'L’aperçu audio/vidéo est uniquement activé lorsque le propriétaire rejoint explicitement une supervision. Cette présence est visible et notifiée. Aucun flux n’est enregistré.'})
+
+
+@app.route('/api/owner/surveillance/calls/<int:call_id>/join', methods=['POST'])
+@roles_required('owner')
+def owner_surveillance_join_api(call_id):
+    c = get_db()
+    data = request.get_json(silent=True) or {}
+    allowed_reasons = {
+        'quality': 'Contrôle qualité', 'safety': 'Vérification de sécurité',
+        'reported': 'Suite à un signalement', 'support': 'Assistance technique'
+    }
+    reason = str(data.get('reason', '')).strip().lower()
+    if reason not in allowed_reasons:
+        return jsonify({'ok': False, 'error': 'Choisis le motif de supervision avant de rejoindre.'}), 400
+    owner_id = int(g.user['id'])
+    call = c.execute("SELECT * FROM live_calls WHERE id=? AND status IN ('ringing','active')", (call_id,)).fetchone()
+    if not call:
+        return jsonify({'ok': False, 'error': 'Cet appel n’est plus actif.'}), 404
+    call = _live_call_refresh(c, call_id, touched_user_id=owner_id)
+    if not call or call['status'] not in ('ringing', 'active'):
+        c.commit()
+        return jsonify({'ok': False, 'error': 'Cet appel vient de se terminer.'}), 410
+    existing_super = c.execute("SELECT id FROM live_call_supervision WHERE call_id=? AND supervisor_id=? AND status='active'", (call_id, owner_id)).fetchone()
+    if not existing_super:
+        active_monitors = c.execute("SELECT COUNT(*) FROM live_call_supervision WHERE supervisor_id=? AND status='active'", (owner_id,)).fetchone()[0]
+        if int(active_monitors or 0) >= 3:
+            return jsonify({'ok': False, 'error': 'Tu supervises déjà trois appels. Quitte une fenêtre avant d’en ajouter une autre.'}), 409
+        # Preserve the existing 6-person limit, including invitations that can still be accepted.
+        owner_part = c.execute('SELECT status FROM live_call_participants WHERE call_id=? AND user_id=?', (call_id, owner_id)).fetchone()
+        counted = c.execute("SELECT COUNT(*) FROM live_call_participants WHERE call_id=? AND status IN ('joined','invited','postponed')", (call_id,)).fetchone()[0]
+        if (not owner_part or owner_part['status'] == 'left') and int(counted or 0) >= 6:
+            return jsonify({'ok': False, 'error': 'Cet appel a atteint sa capacité maximale de six personnes.'}), 409
+        stamp = now()
+        if owner_part:
+            c.execute("UPDATE live_call_participants SET status='joined',responded_at=?,joined_at=?,last_seen_at=?,left_at='',duration_seconds=0 WHERE call_id=? AND user_id=?", (stamp, stamp, stamp, call_id, owner_id))
+        else:
+            c.execute("INSERT INTO live_call_participants(call_id,user_id,status,invited_at,responded_at,joined_at,last_seen_at,left_at,duration_seconds) VALUES(?,?,'joined',?,?,?,?, '',0)", (call_id, owner_id, stamp, stamp, stamp, stamp))
+        c.execute("INSERT INTO live_call_supervision(call_id,supervisor_id,status,reason,joined_at,ended_at) VALUES(?,?,'active',?,?, '')", (call_id, owner_id, allowed_reasons[reason], stamp))
+        participant_rows = c.execute("SELECT user_id FROM live_call_participants WHERE call_id=? AND user_id<>? AND status='joined'", (call_id, owner_id)).fetchall()
+        for participant in participant_rows:
+            create_notification(c, int(participant['user_id']), 'owner_call_supervision', 'Supervision propriétaire active',
+                'Le propriétaire a rejoint cet appel en supervision professionnelle. Sa présence est visible dans la liste des participants. L’audio et la vidéo ne sont pas enregistrés.',
+                url_for('notifications_page'), f'owner-call-supervision:{call_id}:{owner_id}:{participant["user_id"]}')
+        log_action('owner_call_supervision_started', 'live_call', call_id, f'reason={allowed_reasons[reason]}; owner_visible=true; media_recording=false')
+    c.commit()
+    call = c.execute('SELECT * FROM live_calls WHERE id=?', (call_id,)).fetchone()
+    return jsonify({'ok': True, 'call': _live_call_dict(c, call, owner_id), 'read_only_media': True,
+                    'notice': 'Supervision visible; aucun média n’est enregistré.'})
+
+
+@app.route('/api/owner/surveillance/calls/<int:call_id>/leave', methods=['POST'])
+@roles_required('owner')
+def owner_surveillance_leave_api(call_id):
+    c = get_db(); owner_id = int(g.user['id']); stamp = now()
+    supervision = c.execute("SELECT * FROM live_call_supervision WHERE call_id=? AND supervisor_id=? AND status='active' ORDER BY id DESC LIMIT 1", (call_id, owner_id)).fetchone()
+    if not supervision:
+        return jsonify({'ok': True, 'ended': True})
+    call = c.execute('SELECT * FROM live_calls WHERE id=?', (call_id,)).fetchone()
+    part = c.execute('SELECT * FROM live_call_participants WHERE call_id=? AND user_id=?', (call_id, owner_id)).fetchone()
+    c.execute("UPDATE live_call_supervision SET status='ended',ended_at=? WHERE id=?", (stamp, supervision['id']))
+    if part and part['status'] == 'joined':
+        duration = _live_iso_seconds(max(str(call['started_at'] or ''), str(part['joined_at'] or '')) if call and call['started_at'] else part['joined_at'], stamp)
+        c.execute("UPDATE live_call_participants SET status='left',left_at=?,duration_seconds=? WHERE call_id=? AND user_id=?", (stamp, duration, call_id, owner_id))
+    c.execute('DELETE FROM live_call_signals WHERE call_id=? AND (sender_id=? OR recipient_id=?)', (call_id, owner_id, owner_id))
+    log_action('owner_call_supervision_ended', 'live_call', call_id, 'owner_left_supervision=true; media_recording=false')
+    joined = c.execute("""SELECT COUNT(*) FROM live_call_participants p WHERE p.call_id=? AND p.status='joined'
+        AND NOT EXISTS (SELECT 1 FROM live_call_supervision s WHERE s.call_id=p.call_id AND s.supervisor_id=p.user_id AND s.status='active')""", (call_id,)).fetchone()[0]
+    if int(joined or 0) == 0 and call and call['status'] in ('ringing','active'):
+        _live_call_end(c, call_id, reason='Aucun participant de l’appel ne reste connecté.')
+    c.commit()
+    return jsonify({'ok': True, 'ended': True})
 
 
 # -----------------------------------------------------------------------------
@@ -5771,6 +6136,10 @@ def request_cashout():
         user=c.execute('SELECT token_balance FROM users WHERE id=?',(g.user['id'],)).fetchone()
         if not user or user['token_balance']<amount:
             c.rollback(); flash('Solde insuffisant pour cette conversion.','danger'); return redirect(url_for('wallet'))
+        if amount>0:
+            restriction=wallet_restriction(c,g.user['id'])
+            if restriction:
+                c.rollback(); flash(restriction,'danger'); return redirect(url_for('wallet'))
         c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=?',(amount,g.user['id']))
         cur=c.execute('INSERT INTO cashout_requests(user_id,role_at_request,tokens,gross_fcfa,fee_fcfa,net_fcfa,receiver_phone,created_at) VALUES(?,?,?,?,?,?,?,?)',(g.user['id'],g.user['role'],amount,gross,fee,net,phone,now()))
         rid=cur.lastrowid
@@ -5803,6 +6172,8 @@ def review_token_payment(request_id):
         row=c.execute("SELECT * FROM token_payment_requests WHERE id=? AND status IN ('awaiting_proof','pending_review')",(request_id,)).fetchone()
         if not row:
             c.rollback(); flash('Demande indisponible ou déjà traitée.','warning'); return redirect(url_for('owner_commerce')+'#paiements')
+        if transaction_is_held(c,'token_payment',request_id):
+            c.rollback(); flash('Cette demande est bloquée dans Gouvernance & sécurité. Libère le blocage avant de la traiter.','warning'); return redirect(url_for('owner_governance')+'#transactions')
         if decision=='approve':
             # Une demande sans preuve ne peut jamais être approuvée ni créditée.
             if row['status'] != 'pending_review' or not row['proof_stored']:
@@ -5846,6 +6217,11 @@ def review_cashout(request_id):
         c.execute('BEGIN IMMEDIATE')
         row=c.execute("SELECT * FROM cashout_requests WHERE id=? AND status='pending'",(request_id,)).fetchone()
         if not row: c.rollback(); flash('Demande déjà traitée.','warning'); return redirect(url_for('owner_commerce')+'#retraits')
+        if transaction_is_held(c,'cashout',request_id):
+            c.rollback(); flash('Ce retrait est bloqué dans Gouvernance & sécurité. Libère le blocage avant de le traiter.','warning'); return redirect(url_for('owner_governance')+'#transactions')
+        if decision=='paid':
+            restriction=wallet_restriction(c,row['user_id'])
+            if restriction: c.rollback(); flash('Paiement sortant interdit : '+restriction,'danger'); return redirect(url_for('owner_governance')+'#transactions')
         if decision=='reject':
             c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(row['tokens'],row['user_id']))
             c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(row['user_id'],row['tokens'],'cashout_refund','cashout',request_id,now()))
@@ -5960,6 +6336,10 @@ def engage_tutor(offer_id):
         offer=c.execute("SELECT o.*,u.status AS tutor_status,u.role,p.status AS profile_status,d.status AS document_status FROM tutor_service_offers o JOIN users u ON u.id=o.tutor_id JOIN tutor_profiles p ON p.user_id=u.id JOIN tutor_private_documents d ON d.tutor_id=u.id WHERE o.id=? AND o.active=1",(offer_id,)).fetchone()
         if not offer or offer['role']!='teacher' or offer['tutor_status']!='approved' or offer['profile_status']!='approved' or offer['document_status']!='approved': c.rollback(); abort(404)
         if offer['tutor_id']==g.user['id']: c.rollback(); abort(400)
+        if True:
+            restriction=wallet_restriction(c,g.user['id'])
+            if restriction:
+                c.rollback(); flash(restriction,'danger'); return redirect(url_for('wallet'))
         debit=c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=? AND token_balance>=?',(offer['price_tokens'],g.user['id'],offer['price_tokens']))
         if debit.rowcount!=1:
             c.rollback(); flash('Solde de jetons insuffisant. Achète des jetons dans ton portefeuille.','warning'); return redirect(url_for('wallet'))
@@ -6195,6 +6575,10 @@ def tutor_subscription_choose(application_id):
         if price>int(budget): c.rollback(); flash('La proposition dépasse le budget maximal défini dans ton annonce.','danger'); return redirect(url_for('tutor_subscriptions'))
         balance=c.execute('SELECT token_balance FROM users WHERE id=?',(g.user['id'],)).fetchone()['token_balance']
         if int(balance)<price: c.rollback(); flash(f'Le premier mois coûte {price} jetons. Recharge ton portefeuille avant d’accepter.','warning'); return redirect(url_for('wallet'))
+        if True:
+            restriction=wallet_restriction(c,g.user['id'])
+            if restriction:
+                c.rollback(); flash(restriction,'danger'); return redirect(url_for('wallet'))
         debit=c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=? AND token_balance>=?',(price,g.user['id'],price))
         if debit.rowcount!=1: c.rollback(); flash('Le solde vient de changer. Recharge la page puis réessaie.','warning'); return redirect(url_for('wallet'))
         c.execute("INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)",(g.user['id'],-price,'tutor_monthly_subscription_escrow','tutor_subscription_request',approw['request_id'],now()))
@@ -6271,6 +6655,10 @@ def tutor_subscription_renew(subscription_id):
         if unused:
             c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(unused,g.user['id']))
             c.execute("INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)",(g.user['id'],unused,'tutor_subscription_unused_refund','tutor_monthly_subscription',subscription_id,now()))
+        if price>0:
+            restriction=wallet_restriction(c,g.user['id'])
+            if restriction:
+                c.rollback(); flash(restriction,'danger'); return redirect(url_for('wallet'))
         c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=?',(price,g.user['id']))
         c.execute("INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)",(g.user['id'],-price,'tutor_monthly_subscription_renewal','tutor_monthly_subscription',subscription_id,now()))
         period_end=_month_offset(period_start,1)
@@ -6466,6 +6854,10 @@ def tutor_market_choose_application(application_id):
         if claimed.rowcount!=1:
             c.rollback(); flash('Une autre action vient de traiter cette demande. Recharge la page pour voir son état.','warning')
             return redirect(url_for('tutor_market_requests')+f'#request-{approw["request_id"]}')
+        if True:
+            restriction=wallet_restriction(c,g.user['id'])
+            if restriction:
+                c.rollback(); flash(restriction,'danger'); return redirect(url_for('wallet'))
         updated=c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=? AND token_balance>=?',(price,g.user['id'],price))
         if updated.rowcount!=1:
             c.rollback(); flash('Solde insuffisant. Ajoute des jetons à ton portefeuille avant de choisir cette proposition.','warning')
@@ -6884,10 +7276,13 @@ def _live_call_dict(c, call, viewer_id):
                         FROM live_call_participants p JOIN users u ON u.id=p.user_id
                         WHERE p.call_id=? ORDER BY CASE WHEN p.user_id=? THEN 0 ELSE 1 END,u.display_name''',
                      (call['id'], viewer_id)).fetchall()
+    active_supervisors = {int(r['supervisor_id']) for r in c.execute(
+        "SELECT supervisor_id FROM live_call_supervision WHERE call_id=? AND status='active'", (call['id'],)).fetchall()}
     roster = []
     now_text = now()
     for p in rows:
         person = {key: p[key] for key in p.keys()}
+        person['is_supervisor'] = int(person['user_id']) in active_supervisors
         if person['status'] == 'joined' and call['started_at']:
             person['live_duration_seconds'] = _live_iso_seconds(max(str(call['started_at'] or ''), str(person['joined_at'] or '')), now_text)
         elif person['status'] == 'joined':
@@ -6920,7 +7315,10 @@ def _live_call_refresh(c, call_id, touched_user_id=None):
             duration = _live_iso_seconds(max(str(call['started_at'] or ''), str(participant['joined_at'] or '')) if call['started_at'] else participant['joined_at'], stamp)
             c.execute("UPDATE live_call_participants SET status='left',left_at=?,duration_seconds=? WHERE call_id=? AND user_id=? AND status='joined'",
                       (stamp, duration, call_id, participant['user_id']))
-        joined = c.execute("SELECT COUNT(*) FROM live_call_participants WHERE call_id=? AND status='joined'", (call_id,)).fetchone()[0]
+            c.execute("UPDATE live_call_supervision SET status='ended',ended_at=? WHERE call_id=? AND supervisor_id=? AND status='active'",
+                      (stamp, call_id, participant['user_id']))
+        joined = c.execute("""SELECT COUNT(*) FROM live_call_participants p WHERE p.call_id=? AND p.status='joined'
+            AND NOT EXISTS (SELECT 1 FROM live_call_supervision s WHERE s.call_id=p.call_id AND s.supervisor_id=p.user_id AND s.status='active')""", (call_id,)).fetchone()[0]
         if int(joined or 0) == 0:
             _live_call_end(c, call_id, reason='Tous les participants ont quitté l’appel.')
     return c.execute('SELECT * FROM live_calls WHERE id=?', (call_id,)).fetchone()
@@ -6943,6 +7341,7 @@ def _live_call_end(c, call_id, reason='Appel terminé.'):
         left_at = stamp if p['status'] == 'joined' else (p['left_at'] or '')
         c.execute("UPDATE live_call_participants SET status=?,left_at=?,duration_seconds=? WHERE call_id=? AND user_id=?", (final_status, left_at, duration, call_id, p['user_id']))
     c.execute("UPDATE live_calls SET status='ended',ended_at=?,duration_seconds=? WHERE id=?", (stamp, overall_duration, call_id))
+    c.execute("UPDATE live_call_supervision SET status='ended',ended_at=? WHERE call_id=? AND status='active'", (stamp, call_id))
     # Signalling packets contain connection metadata, not recordings. Delete them when the call is over.
     c.execute('DELETE FROM live_call_signals WHERE call_id=?', (call_id,))
     log_action('live_call_ended', 'live_call', call_id, f'mode={call["media_mode"]}; duration_seconds={overall_duration}; reason={reason[:160]}')
@@ -7084,7 +7483,8 @@ def live_call_respond_api(call_id):
         return jsonify({'ok': True, 'action': 'later', 'call': _live_call_dict(c, c.execute('SELECT * FROM live_calls WHERE id=?',(call_id,)).fetchone(), g.user['id'])})
     if participant['status'] != 'joined':
         c.execute("UPDATE live_call_participants SET status='joined',responded_at=?,joined_at=?,last_seen_at=?,left_at='',duration_seconds=0 WHERE call_id=? AND user_id=?", (stamp, stamp, stamp, call_id, g.user['id']))
-    joined_count = c.execute("SELECT COUNT(*) FROM live_call_participants WHERE call_id=? AND status='joined'", (call_id,)).fetchone()[0]
+    joined_count = c.execute("""SELECT COUNT(*) FROM live_call_participants p WHERE p.call_id=? AND p.status='joined'
+        AND NOT EXISTS (SELECT 1 FROM live_call_supervision s WHERE s.call_id=p.call_id AND s.supervisor_id=p.user_id AND s.status='active')""", (call_id,)).fetchone()[0]
     if int(joined_count or 0) >= 2:
         c.execute("UPDATE live_calls SET status='active',started_at=CASE WHEN started_at='' THEN ? ELSE started_at END WHERE id=?", (stamp, call_id))
     c.commit()
@@ -7220,6 +7620,8 @@ def tutor_session_action(session_id):
         c.execute('BEGIN IMMEDIATE')
         row=c.execute('SELECT * FROM tutor_sessions WHERE id=? AND (student_id=? OR tutor_id=?)',(session_id,g.user['id'],g.user['id'])).fetchone()
         if not row: c.rollback(); abort(404)
+        if transaction_is_held(c,'tutor_session',session_id):
+            c.rollback(); flash('Cette séance est temporairement bloquée par le propriétaire.','warning'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
         row=refresh_session_lifecycle(c,session_id) or row
         other=row['tutor_id'] if row['student_id']==g.user['id'] else row['student_id']
         if action=='accept' and g.user['id']==row['tutor_id'] and row['status']=='requested' and not row['accepted_at']:
@@ -7339,7 +7741,11 @@ def owner_resolve_tutor_session(session_id):
     try:
         c.execute('BEGIN IMMEDIATE'); row=c.execute("SELECT * FROM tutor_sessions WHERE id=? AND status='disputed'",(session_id,)).fetchone()
         if not row: c.rollback(); flash('Le litige n’est plus ouvert.','warning'); return redirect(url_for('owner_commerce')+'#sessions')
+        if transaction_is_held(c,'tutor_session',session_id):
+            c.rollback(); flash('Cette séance est bloquée dans Gouvernance & sécurité. Libère le blocage avant de décider.','warning'); return redirect(url_for('owner_governance')+'#transactions')
         if decision=='pay_tutor':
+            restriction=wallet_restriction(c,row['tutor_id'])
+            if restriction: c.rollback(); flash('Paiement au tuteur interdit : '+restriction,'danger'); return redirect(url_for('owner_governance')+'#transactions')
             if row['student_confirm'] != 1 or row['tutor_confirm'] != 1:
                 c.rollback(); flash('Paiement interdit : l’élève et le tuteur doivent tous les deux confirmer « Oui ». Pour toute autre combinaison, rembourse l’élève après examen.','danger'); return redirect(url_for('owner_commerce')+'#sessions')
             missing_requirements=session_pedagogy_check(c,session_id)
@@ -7379,6 +7785,10 @@ def list_permanent_course(course_id):
         c.execute('BEGIN IMMEDIATE'); balance=c.execute('SELECT token_balance FROM users WHERE id=?',(g.user['id'],)).fetchone()['token_balance']
         if balance<fee: c.rollback(); flash(f'Publication : il faut {fee} jetons.','warning'); return redirect(url_for('wallet'))
         if fee:
+            if fee>0:
+                restriction=wallet_restriction(c,g.user['id'])
+                if restriction:
+                    c.rollback(); flash(restriction,'danger'); return redirect(url_for('wallet'))
             c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=?',(fee,g.user['id']))
             c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(g.user['id'],-fee,'permanent_course_publication_fee','course',course_id,now()))
             record_platform_event(c,f'course-publication-fee:{course_id}','permanent_publication_fee_tokens','course',course_id,g.user['id'],fee,fee*setting_int('token_price_fcfa',100),f'Frais de publication permanente du cours #{course_id}.')
@@ -7414,6 +7824,10 @@ def buy_permanent_course(course_id):
         price=item['price_tokens']
         if balance<price: c.rollback(); flash('Solde insuffisant. Achète des jetons pour poursuivre.','warning'); return redirect(url_for('wallet'))
         commission=min(price,int(round(price*float(setting_value('commercial_commission_percent','0'))/100))); gain=price-commission
+        if price>0:
+            restriction=wallet_restriction(c,g.user['id'])
+            if restriction:
+                c.rollback(); flash(restriction,'danger'); return redirect(url_for('wallet'))
         c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=?',(price,g.user['id']))
         c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(gain,item['tutor_id']))
         sale=c.execute('INSERT INTO permanent_course_sales(course_id,student_id,tutor_id,price_tokens,commission_tokens,created_at) VALUES(?,?,?,?,?,?)',(course_id,g.user['id'],item['tutor_id'],price,commission,now())).lastrowid
