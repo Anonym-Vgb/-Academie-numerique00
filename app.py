@@ -1,12 +1,13 @@
 from __future__ import annotations
 import csv, io, os, secrets, sqlite3, json, mimetypes, re, hashlib, time, html, shutil, base64, math, random, threading
 import xml.etree.ElementTree as ET, zipfile
+import queue
 from urllib.request import Request, urlopen
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from functools import wraps
 from concurrent.futures import ThreadPoolExecutor
-from flask import Flask, abort, flash, g, jsonify, make_response, redirect, render_template, request, session, url_for, send_file
+from flask import Flask, Response, abort, flash, g, jsonify, make_response, redirect, render_template, request, session, stream_with_context, url_for, send_file
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 from urllib.parse import urlparse, parse_qs, urlencode, urlsplit, urlunsplit
@@ -36,6 +37,77 @@ SESSION_TTL_SECONDS = 30 * 60
 _PUSH_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix='vagabond-push')
 _CHAT_RETENTION_LAST_CHECK = 0.0
 _CHAT_RETENTION_CHECK_LOCK = threading.Lock()
+
+# One EventSource per authenticated page; PostgreSQL NOTIFY fans events out across
+# Gunicorn workers without streaming message contents or personal identifiers.
+_LIVE_SUBSCRIBERS = set()
+_LIVE_SUBSCRIBERS_LOCK = threading.RLock()
+_LIVE_LISTENER_LOCK = threading.Lock()
+_LIVE_LISTENER_STARTED = False
+_LIVE_ALLOWED_TOPICS = {"calls", "chat", "notifications", "presence", "tutoring_presence",
+                        "tutoring", "commerce", "accounts", "moderation", "operations",
+                        "learning", "competitions", "site"}
+
+def _broadcast_live_change(topic="site"):
+    topic = topic if topic in _LIVE_ALLOWED_TOPICS else "site"
+    with _LIVE_SUBSCRIBERS_LOCK:
+        subscribers = tuple(_LIVE_SUBSCRIBERS)
+    for subscriber in subscribers:
+        try:
+            subscriber.put_nowait(topic)
+        except queue.Full:
+            # Collapse bursts into one refresh marker rather than accumulating stale events.
+            try:
+                while True: subscriber.get_nowait()
+            except queue.Empty:
+                pass
+            try: subscriber.put_nowait(topic)
+            except queue.Full: pass
+
+def _postgres_live_listener_loop():
+    """One LISTEN connection per web worker; all page streams share its notifications."""
+    while True:
+        connection = None
+        try:
+            import psycopg
+            database_url = os.environ.get("DATABASE_URL", "").strip()
+            if not database_url:
+                return
+            if database_url.startswith("postgres://"):
+                database_url = "postgresql://" + database_url[len("postgres://"):]
+            connection = psycopg.connect(database_url, autocommit=True, connect_timeout=8,
+                                         application_name="campus-live-listener")
+            connection.execute("LISTEN campus_live_changes")
+            for notification in connection.notifies(timeout=10.0, stop_after=1):
+                _broadcast_live_change(getattr(notification, "payload", "site"))
+        except Exception as exc:
+            app.logger.warning("Campus live listener reconnecting (%s)", type(exc).__name__)
+            time.sleep(2)
+        finally:
+            if connection is not None:
+                try: connection.close()
+                except Exception: pass
+
+def _ensure_live_listener():
+    global _LIVE_LISTENER_STARTED
+    if not using_postgres():
+        return
+    with _LIVE_LISTENER_LOCK:
+        if _LIVE_LISTENER_STARTED:
+            return
+        _LIVE_LISTENER_STARTED = True
+        threading.Thread(target=_postgres_live_listener_loop, name="campus-live-listener", daemon=True).start()
+
+def _live_topic_for_request_path(path):
+    path = str(path or "")
+    if "/live/call" in path or "/api/live/calls" in path: return "calls"
+    if any(part in path for part in ("/messages", "/community", "/workspace", "/duel", "/competition-room")): return "chat"
+    if any(part in path for part in ("/tutor", "/session", "/subscription")): return "tutoring"
+    if any(part in path for part in ("/commerce", "/wallet", "/payment", "/cashout", "/payout", "/marketplace")): return "commerce"
+    if any(part in path for part in ("/media-review", "/moderation", "/reports", "/complaints")): return "moderation"
+    if any(part in path for part in ("/notification", "/unread-counts")): return "notifications"
+    if any(part in path for part in ("/presence", "/account", "/user")): return "presence"
+    return "site"
 
 ROLES = {'owner':'Propriétaire', 'admin':'Administrateur', 'teacher':'Tuteur', 'learner':'Étudiant'}
 # Never ship a public owner-registration PIN. Configure VAGABOND_OWNER_REGISTRATION_PIN in the environment.
@@ -1430,6 +1502,12 @@ def prevent_stale_session_pages(response):
             # intentionally opened in another tab to start a fresh login.
             if parsed_location.path not in (url_for('login'), url_for('logout')) and not parsed_location.path.startswith('/static/'):
                 response.headers['Location'] = _with_tab_token(location, token)
+    # Local SQLite development has no cross-worker NOTIFY; fan out successful user writes
+    # within this process. Production PostgreSQL publishes inside the DB transaction.
+    if (not using_postgres() and request.method in {'POST','PUT','PATCH','DELETE'}
+            and response.status_code < 400
+            and request.path not in {'/api/presence/heartbeat','/api/session/activity','/api/live/stream','/onboarding/complete'}):
+        _broadcast_live_change(_live_topic_for_request_path(request.path))
     response.headers.setdefault('Referrer-Policy', 'no-referrer')
     response.headers.setdefault('X-Content-Type-Options', 'nosniff')
     response.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
@@ -1983,6 +2061,67 @@ def login_required(fn):
 def csrf_token_api():
     response = jsonify({'token': csrf_token()})
     response.headers['Cache-Control'] = 'no-store, private, max-age=0'
+    return response
+
+
+@app.route('/api/live/stream')
+@login_required
+def live_events_stream():
+    """Authenticated, content-free live event stream shared by the app shell and modules."""
+    user_id = int(g.user['id'])
+    user_session_id = str(session.get('auth_session_id') or '')
+    user_tab_token = str(session.get('auth_tab_session') or '')
+    subscriber = queue.Queue(maxsize=64)
+    _ensure_live_listener()
+    with _LIVE_SUBSCRIBERS_LOCK:
+        _LIVE_SUBSCRIBERS.add(subscriber)
+
+    def generate():
+        last_validation = time.monotonic()
+        try:
+            yield 'event: ready\ndata: {"connected":true}\n\n'
+            while True:
+                try:
+                    topic = subscriber.get(timeout=12.0)
+                    payload = json.dumps({'topic': topic, 'at': now()}, separators=(',', ':'))
+                    yield 'event: change\ndata: ' + payload + '\n\n'
+                except queue.Empty:
+                    yield ': keep-alive\n\n'
+                current = time.monotonic()
+                if current - last_validation >= 75:
+                    last_validation = current
+                    check = None
+                    try:
+                        check = connect_database(DB_PATH, timeout=5)
+                        active = check.execute("SELECT ls.session_id,ls.last_activity_at,ls.started_at,u.status FROM login_sessions ls JOIN users u ON u.id=ls.user_id WHERE ls.user_id=?", (user_id,)).fetchone()
+                        valid = bool(active and active['status'] == 'approved' and
+                                     secrets.compare_digest(str(active['session_id']), user_session_id) and
+                                     _valid_tab_token(user_tab_token) and
+                                     time.time() - float(active['last_activity_at'] or active['started_at']) < SESSION_TTL_SECONDS)
+                        if not valid:
+                            yield 'event: auth-expired\ndata: {"reauthenticate":true}\n\n'
+                            break
+                    except Exception:
+                        yield ': temporary validation issue\n\n'
+                    finally:
+                        if check is not None:
+                            try: check.close()
+                            except Exception: pass
+        except GeneratorExit:
+            raise
+        finally:
+            with _LIVE_SUBSCRIBERS_LOCK:
+                _LIVE_SUBSCRIBERS.discard(subscriber)
+
+    # Release the request's normal database connection; stream uses one shared worker listener.
+    request_db = g.pop('db', None)
+    if request_db is not None:
+        try: request_db.close()
+        except Exception: pass
+    response = Response(stream_with_context(generate()), mimetype='text/event-stream')
+    response.headers['Cache-Control'] = 'no-cache, no-store, no-transform'
+    response.headers['X-Accel-Buffering'] = 'no'
+    response.headers['Connection'] = 'keep-alive'
     return response
 
 

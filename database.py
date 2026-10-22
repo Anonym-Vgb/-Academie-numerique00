@@ -18,6 +18,68 @@ _KNOWN_ID_TABLES: set[str] = set()
 _BIND_TOKEN = "\x01CAMPUS_BIND\x02"
 
 
+def _live_topic_for_statement(statement: str):
+    """Return a content-free live-update topic for a successful SQL mutation."""
+    text = str(statement or "").strip()
+    match = re.match(r"(?is)^INSERT\s+(?:OR\s+(?:IGNORE|REPLACE)\s+)?INTO\s+([\w]+)", text)
+    if not match:
+        match = re.match(r"(?is)^UPDATE\s+([\w]+)", text)
+    if not match:
+        match = re.match(r"(?is)^DELETE\s+FROM\s+([\w]+)", text)
+    if not match:
+        match = re.match(r"(?is)^REPLACE\s+INTO\s+([\w]+)", text)
+    if not match:
+        match = re.match(r"(?is)^MERGE\s+INTO\s+([\w]+)", text)
+    if not match:
+        return None
+    table = match.group(1).lower()
+    # High-frequency maintenance/auth tables should not cause page-wide refreshes.
+    if table in {"login_sessions", "owner_pin_attempts", "registration_status_checks",
+                 "app_settings", "push_subscriptions", "notification_preferences"}:
+        return None
+    if table.startswith("live_call"):
+        return "calls"
+    if table in {"direct_messages", "community_messages", "tutor_workspace_messages",
+                 "group_messages", "duel_room_messages", "competition_room_messages",
+                 "tutor_session_messages"}:
+        return "chat"
+    if table == "notifications":
+        return "notifications"
+    if table in {"courses", "lessons", "resources", "quizzes", "questions", "attempts",
+                 "answers", "assignments", "assignment_submissions", "lesson_progress",
+                 "course_versions", "media_items", "tutor_profiles"}:
+        return "learning"
+    if table in {"competitions", "competition_questions", "competition_entries", "duels", "duel_participants"}:
+        return "competitions"
+    if table == "user_presence":
+        return "presence"
+    if table == "tutor_session_presence":
+        return "tutoring_presence"
+    if table in {"tutor_workspace_members", "tutor_workspace_files", "tutor_workspaces"}:
+        return "tutoring"
+    if (table.startswith("tutor_session") or table.startswith("tutor_subscription") or
+        table.startswith("tutor_monthly") or table.startswith("tutor_market") or
+        table.startswith("tutor_request") or table.startswith("tutor_service") or
+        table.startswith("student_tutor")):
+        return "tutoring"
+    if (table.startswith("token_payment") or table.startswith("cashout") or
+        table.startswith("tutor_payout") or table.startswith("wallet") or
+        table.startswith("platform_ledger") or table.startswith("token_ledger") or
+        table.startswith("permanent_course_sales") or table.startswith("payment_records") or
+        table.startswith("owner_transaction_controls")):
+        return "commerce"
+    if table in {"users", "groups_table", "group_members", "group_requests",
+                 "admin_permissions", "admin_permission_profiles", "temporary_bans",
+                 "owner_governance_audit", "disciplinary_cases"}:
+        return "accounts"
+    if ("report" in table or "moderation" in table or "shared_media" in table or
+        table.startswith("tutor_private_documents")):
+        return "moderation"
+    if table in {"activity_log", "announcements"}:
+        return "operations"
+    return "site"
+
+
 def using_postgres() -> bool:
     return bool(os.environ.get("DATABASE_URL", "").strip())
 
@@ -295,6 +357,24 @@ class PostgreSQLConnection:
             cursor.execute(sql, params)
         return cursor
 
+    def _notify_live_change(self, topic):
+        """Notify active SSE subscribers only after commit; never fail the business write if notify fails."""
+        if not topic:
+            return
+        savepoint = f"campus_live_notify_{next(self._savepoint_ids)}"
+        try:
+            self._execute_raw(f"SAVEPOINT {savepoint}")
+            cursor = self._execute_raw("SELECT pg_notify('campus_live_changes', %s)", (str(topic)[:80],))
+            cursor.close()
+            self._execute_raw(f"RELEASE SAVEPOINT {savepoint}")
+        except self._psycopg.Error:
+            # A notification transport failure should not roll back the actual data mutation.
+            try:
+                self._execute_raw(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                self._execute_raw(f"RELEASE SAVEPOINT {savepoint}")
+            except self._psycopg.Error:
+                pass
+
     def _pragma_table_info(self, table: str):
         if not re.fullmatch(r"[A-Za-z_][\w]*", table):
             raise sqlite3.OperationalError("Nom de table invalide dans PRAGMA table_info")
@@ -388,6 +468,8 @@ class PostgreSQLConnection:
                     self._last_insert_id = lastrowid
                     names = [d.name for d in raw_cursor.description] if raw_cursor.description else ["id"]
                     pending_rows.append(HybridRow(names, row))
+            if write_statement:
+                self._notify_live_change(_live_topic_for_statement(statement))
             if savepoint:
                 self._execute_raw(f"RELEASE SAVEPOINT {savepoint}")
             return PostgresCursor(raw_cursor, pending_rows=pending_rows, lastrowid=lastrowid)
@@ -424,6 +506,8 @@ class PostgreSQLConnection:
                 translated = translated.replace("%", "%%")
             translated = translated.replace(_BIND_TOKEN, "%s")
             cur.executemany(translated, params_list)
+            if write_statement:
+                self._notify_live_change(_live_topic_for_statement(statement))
             if savepoint:
                 self._execute_raw(f"RELEASE SAVEPOINT {savepoint}")
             return PostgresCursor(cur)

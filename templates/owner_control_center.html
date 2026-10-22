@@ -107,7 +107,7 @@
     if(eventRoot){eventRoot.replaceChildren();(d.events||[]).slice(0,8).forEach(item=>{const row=document.createElement('div');row.className='owner-command-event';const dot=document.createElement('i');dot.className='owner-command-event-dot';const body=document.createElement('span');body.className='owner-command-event-copy';body.append(escText('b','',actionLabels[item.action]||item.label||'Action enregistrée'),escText('small','',String(item.actor||'Bot Campus')+' · '+String(item.object||'activité')));row.append(dot,body,escText('time','',timeLabel(item.created_at)));eventRoot.append(row)});if(!eventRoot.children.length)eventRoot.append(escText('div','owner-command-placeholder','Aucune activité récente.'))}
    }catch(_){const updated=document.getElementById('owner-command-updated');if(updated)updated.textContent='Flux momentanément indisponible';if(eventRoot)eventRoot.replaceChildren(escText('div','owner-command-placeholder','Impossible de charger le journal pour le moment.'))}
  }
- loadQueue();loadFeed();setInterval(()=>{if(!document.hidden){loadQueue();loadFeed()}},5000);document.addEventListener('visibilitychange',()=>{if(!document.hidden){loadQueue();loadFeed()}});
+ const liveOwnerRefresh=()=>{if(document.hidden)return;loadQueue();loadFeed()};let liveOwnerTimer=null;window.CampusLive?.subscribe('*',()=>{clearTimeout(liveOwnerTimer);liveOwnerTimer=setTimeout(liveOwnerRefresh,120)});loadQueue();loadFeed();setInterval(liveOwnerRefresh,30000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)liveOwnerRefresh()});
 })();
 </script>
 {% endblock %}

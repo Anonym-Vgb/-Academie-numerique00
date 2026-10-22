@@ -76,7 +76,7 @@
  const syncCount=()=>{if(count&&input)count.textContent=input.value.length+' / 2000';};input?.addEventListener('input',syncCount);syncCount();
  input?.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();if((input.value.trim()||document.getElementById('community-attachment-input')?.files.length)&&form?.requestSubmit)form.requestSubmit();}});
  const notifyBtn=document.getElementById('enable-browser-notifications');notifyBtn?.addEventListener('click',async()=>{if(!('Notification'in window)){notifyBtn.textContent='Notifications non prises en charge';return;}try{const result=await Notification.requestPermission();notifyBtn.textContent=result==='granted'?'Notifications autorisées': 'Autorisation non accordée';}catch(_){notifyBtn.textContent='Autorisation impossible';}});
- box.scrollTop=box.scrollHeight;setInterval(poll,2500);
+ box.scrollTop=box.scrollHeight;window.CampusLive?.subscribe(['chat','notifications','site'],()=>poll());setInterval(poll,30000);
 })();
 </script>
 {% include '_live_call_script.html' %}
