@@ -20,9 +20,9 @@
     @media(max-width:700px){.campus-live-indicator{padding:.35rem}.campus-live-indicator .live-label{display:none}}
   </style>
   <title>{% block title %}Campus Numérique — Apprendre, pratiquer, progresser{% endblock %}</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=1.6.1-owner-ops">
-  {% if current_user and current_user.status=='approved' %}<link rel="stylesheet" href="{{ url_for('static', filename='governance.css') }}?v=1.6.1-ui-step8">{% endif %}
-  {% if current_user and current_user.role=='owner' and request.endpoint in ['owner_commerce','owner_commerce_tracking'] %}<link rel="stylesheet" href="{{ url_for('static', filename='owner_hacker.css') }}?v=1.6.1-ui-step8">{% endif %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=1.6.1-fidelisation-assistance">
+  {% if current_user and current_user.status=='approved' %}<link rel="stylesheet" href="{{ url_for('static', filename='governance.css') }}?v=1.6.1-fidelisation-assistance">{% endif %}
+  {% if current_user and current_user.role=='owner' and request.endpoint in ['owner_commerce','owner_commerce_tracking'] %}<link rel="stylesheet" href="{{ url_for('static', filename='owner_hacker.css') }}?v=1.6.1-fidelisation-assistance">{% endif %}
   <style>
     .session-checklist-form,.checklist-question,.interactive-question{border:1px solid var(--line,#dce4ef);border-radius:13px;padding:.9rem;margin:.7rem 0;min-width:0}
     .checklist-question legend,.interactive-question legend{padding:0 .35rem;font-weight:700}
@@ -137,6 +137,8 @@
       {% if current_user.role in ['owner','admin'] %}
       <details class="nav-group"><summary>Gestion <span class="chevron">⌄</span></summary><div class="nav-menu nav-menu-right">
         <a href="{{ url_for('owner_control_center') if current_user.role=='owner' else url_for('admin') }}"><span class="nav-menu-icon">⚙</span><span><b>{{ 'Centre de commandement' if current_user.role=='owner' else 'Administration' }}</b><small>Contrôle, opérations et validations</small></span></a>
+        {% if current_user.role=='owner' %}<a href="{{ url_for('owner_retention') }}"><span class="nav-menu-icon">↗</span><span><b>Fidélisation & activité</b><small>Activation, apprentissage et retours</small></span></a>{% endif %}
+        {% if current_user.role=='owner' %}<a href="{{ url_for('owner_support_tickets') }}"><span class="nav-menu-icon">?</span><span><b>Centre d’assistance</b><small>Répondre aux demandes d’aide</small></span></a>{% endif %}
         {% if admin_has_permission('view_monitoring') %}<a href="{{ url_for('admin_monitoring') }}"><span class="nav-menu-icon">◉</span><span><b>Surveillance en direct</b><small>Sessions, activité et alertes</small></span></a>{% endif %}
         <a href="{{ url_for('community') }}"><span class="nav-menu-icon">☷</span><span><b>Chat général</b><small>Échanges de la communauté</small></span></a>
         <a href="{{ url_for('announcements_page') }}"><span class="nav-menu-icon">📣</span><span><b>Annonces générales</b><small>Publier ou lire les annonces</small></span></a>
@@ -170,6 +172,8 @@
     <nav class="sidebar-nav owner-sidebar-nav">
       <span class="sidebar-section-label">CENTRE DE COMMANDEMENT</span>
       <a class="sidebar-link {% if request.endpoint=='owner_control_center' %}active{% endif %}" href="{{ url_for('owner_control_center') }}"><span>◈</span><b>Centre de commandement</b></a>
+      <a class="sidebar-link {% if request.endpoint=='owner_retention' %}active{% endif %}" href="{{ url_for('owner_retention') }}"><span>↗</span><b>Fidélisation & activité</b></a>
+      <a class="sidebar-link {% if request.endpoint in ['owner_support_tickets','owner_support_update'] %}active{% endif %}" href="{{ url_for('owner_support_tickets') }}"><span>?</span><b>Centre d’assistance</b></a>
       <a class="sidebar-link {% if request.endpoint=='owner_advanced_console' %}active{% endif %}" href="{{ url_for('owner_advanced_console') }}"><span>⚙</span><b>Outils avancés</b></a>
       <a class="sidebar-link {% if request.endpoint=='owner_governance' %}active{% endif %}" href="{{ url_for('owner_governance') }}"><span>⛨</span><b>Gouvernance & sécurité</b></a>
       <a class="sidebar-link {% if request.endpoint=='owner_system_check' %}active{% endif %}" href="{{ url_for('owner_system_check') }}"><span>⌁</span><b>Diagnostic système</b></a>
@@ -202,6 +206,7 @@
       <a class="sidebar-link {% if request.endpoint=='competitions' %}active{% endif %}" href="{{ url_for('competitions') }}"><span>♜</span><b>Compétitions</b></a>
       <a class="sidebar-link {% if request.endpoint=='duels' %}active{% endif %}" href="{{ url_for('duels') }}"><span>⚡</span><b>Duels</b></a>
       <a class="sidebar-link" href="{{ url_for('bulk_tools') }}"><span>☷</span><b>Actions groupées</b></a>
+      <a class="sidebar-link {% if request.endpoint in ['help_center','help_ticket_reply','help_ticket_close'] %}active{% endif %}" href="{{ url_for('help_center') }}"><span>?</span><b>Centre d’aide</b></a>
       <span class="sidebar-section-label">MON COMPTE</span>
       <a class="sidebar-link {% if request.endpoint=='public_profile' %}active{% endif %}" href="{{ url_for('public_profile',user_id=current_user.id) }}"><span>◉</span><b>Mon profil</b></a>
       <a class="sidebar-link {% if request.endpoint=='notifications_page' %}active{% endif %}" href="{{ url_for('notifications_page') }}"><span>♧</span><b>Notifications</b><span class="sidebar-count" id="sidebar-notification-count" {% if not unread_notifications %}hidden{% endif %}>{{ unread_notifications if unread_notifications else '' }}</span></a>
@@ -247,6 +252,7 @@
       {% if admin_has_permission('manage_resources') %}<a class="sidebar-link {% if request.endpoint in ['media_room','media_new'] %}active{% endif %}" href="{{ url_for('media_room') }}"><span>▣</span><b>Ressources et médias</b></a>{% endif %}
       {% if admin_has_permission('manage_tutor_profiles') %}<a class="sidebar-link" href="{{ url_for('admin_tutor_profiles') }}"><span>♧</span><b>Profils de tuteurs</b></a>{% endif %}{% if admin_has_permission('moderate_community') %}<a class="sidebar-link" href="{{ url_for('community_moderation') }}"><span>⚖</span><b>Modération communautaire</b></a>{% endif %}{% if current_user.role=='owner' %}<a class="sidebar-link {% if request.endpoint=='owner_media_review' %}active{% endif %}" href="{{ url_for('owner_media_review') }}"><span>▣</span><b>Certification des médias</b></a><a class="sidebar-link {% if request.endpoint in ['owner_bot_settings','owner_bot_run_media_validation'] %}active{% endif %}" href="{{ url_for('owner_bot_settings') }}"><span>✦</span><b>Bot Campus · Paramètres</b></a><a class="sidebar-link" href="{{ url_for('owner_reports') }}"><span>⚑</span><b>Signalements</b></a><a class="sidebar-link" href="{{ url_for('owner_judgment') }}"><span>⚖</span><b>Jugement & convocations</b></a><a class="sidebar-link" href="{{ url_for('bulk_tools') }}"><span>☷</span><b>Actions groupées</b></a>{% endif %}
       {% endif %}
+      <a class="sidebar-link {% if request.endpoint in ['help_center','help_ticket_reply','help_ticket_close'] %}active{% endif %}" href="{{ url_for('help_center') }}"><span>?</span><b>Centre d’aide</b></a>
       <span class="sidebar-section-label">MON COMPTE</span>
       <a class="sidebar-link {% if request.endpoint=='public_profile' %}active{% endif %}" href="{{ url_for('public_profile',user_id=current_user.id) }}"><span>◉</span><b>Mon profil</b></a>
       <a class="sidebar-link {% if request.endpoint=='notifications_page' %}active{% endif %}" href="{{ url_for('notifications_page') }}"><span>♧</span><b>Notifications</b><span class="sidebar-count" id="sidebar-notification-count" {% if not unread_notifications %}hidden{% endif %}>{{ unread_notifications if unread_notifications else '' }}</span></a>

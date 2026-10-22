@@ -375,6 +375,20 @@ def init_db():
       sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, message TEXT NOT NULL, created_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_group_messages_group ON group_messages(group_id,id);
     CREATE TABLE IF NOT EXISTS xp_ledger(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, amount INTEGER NOT NULL CHECK(amount<>0), reason TEXT NOT NULL, reference_type TEXT NOT NULL, reference_id INTEGER NOT NULL, created_at TEXT NOT NULL, UNIQUE(user_id,reason,reference_type,reference_id));
+    CREATE TABLE IF NOT EXISTS learner_weekly_goals(
+      id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      week_start TEXT NOT NULL, target_lessons INTEGER NOT NULL DEFAULT 3 CHECK(target_lessons BETWEEN 1 AND 20),
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(user_id,week_start));
+    CREATE TABLE IF NOT EXISTS support_tickets(
+      id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      category TEXT NOT NULL CHECK(category IN ('technical','course_access','payment','tutoring','account','other')),
+      subject TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','in_progress','resolved','closed')),
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, resolved_at TEXT DEFAULT '', closed_at TEXT DEFAULT '');
+    CREATE INDEX IF NOT EXISTS idx_support_tickets_status_updated ON support_tickets(status,updated_at DESC);
+    CREATE TABLE IF NOT EXISTS support_ticket_messages(
+      id INTEGER PRIMARY KEY, ticket_id INTEGER NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,
+      author_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, body TEXT NOT NULL, created_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_support_ticket_messages_ticket ON support_ticket_messages(ticket_id,id);
     CREATE TABLE IF NOT EXISTS competitions(id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'solo' CHECK(kind IN ('solo','team')), status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','closed','completed')), reward_xp INTEGER NOT NULL DEFAULT 20, reward_tokens INTEGER NOT NULL DEFAULT 5, created_by INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL, ends_at TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS competition_questions(id INTEGER PRIMARY KEY, competition_id INTEGER NOT NULL REFERENCES competitions(id) ON DELETE CASCADE, prompt TEXT NOT NULL, question_type TEXT NOT NULL DEFAULT 'mcq' CHECK(question_type IN ('mcq','numeric','short')), options_json TEXT NOT NULL DEFAULT '[]', correct_json TEXT NOT NULL, explanation TEXT DEFAULT '', points REAL NOT NULL DEFAULT 1 CHECK(points>0), position INTEGER NOT NULL DEFAULT 1);
     CREATE TABLE IF NOT EXISTS competition_entries(id INTEGER PRIMARY KEY, competition_id INTEGER NOT NULL REFERENCES competitions(id) ON DELETE CASCADE, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, team_name TEXT DEFAULT '', submission TEXT DEFAULT '', score REAL NOT NULL DEFAULT 0, joined_at TEXT NOT NULL, submitted_at TEXT, UNIQUE(competition_id,user_id));
@@ -3099,6 +3113,148 @@ def account_status():
     if not g.user: return redirect(url_for('login'))
     return render_template('account_status.html', user=g.user)
 
+def _learner_dashboard_context(c, user_id):
+    # Build learner-facing next steps from actual enrolments and completed work.
+    current = datetime.now(timezone.utc)
+    monday = current.date() - timedelta(days=current.weekday())
+    next_monday = monday + timedelta(days=7)
+    week_start = monday.isoformat()
+    week_start_ts = monday.isoformat() + 'T00:00:00+00:00'
+    next_week_ts = next_monday.isoformat() + 'T00:00:00+00:00'
+
+    goal_row = c.execute('SELECT target_lessons FROM learner_weekly_goals WHERE user_id=? AND week_start=?',
+                         (user_id, week_start)).fetchone()
+    weekly_goal = int(goal_row['target_lessons']) if goal_row else 3
+    completed_this_week = int(c.execute('''SELECT COUNT(*) FROM lesson_progress
+        WHERE user_id=? AND completed_at>=? AND completed_at<?''',
+        (user_id, week_start_ts, next_week_ts)).fetchone()[0])
+    goal_percent = min(100, int(round(completed_this_week * 100 / max(1, weekly_goal))))
+
+    enrolled_rows = c.execute('''SELECT c.id,c.title,c.subject,c.level,c.summary,
+          COUNT(DISTINCT l.id) AS lesson_count,
+          COUNT(DISTINCT lp.lesson_id) AS completed_count,
+          MAX(lp.completed_at) AS last_lesson_at
+        FROM enrollments e JOIN courses c ON c.id=e.course_id
+        LEFT JOIN lessons l ON l.course_id=c.id AND l.status='published'
+        LEFT JOIN lesson_progress lp ON lp.lesson_id=l.id AND lp.user_id=e.user_id
+        WHERE e.user_id=? AND c.status='published'
+        GROUP BY c.id,c.title,c.subject,c.level,c.summary
+        ORDER BY CASE WHEN MAX(lp.completed_at) IS NULL THEN 1 ELSE 0 END,MAX(lp.completed_at) DESC,c.title LIMIT 25''', (user_id,)).fetchall()
+    enrolled = []
+    for row in enrolled_rows:
+        item = dict(row)
+        total = int(item.get('lesson_count') or 0)
+        completed = int(item.get('completed_count') or 0)
+        item['progress_percent'] = min(100, int(round(completed * 100 / total))) if total else 0
+        item['next_lesson'] = None
+        if total and completed < total:
+            item['next_lesson'] = c.execute('''SELECT l.id,l.title FROM lessons l
+                WHERE l.course_id=? AND l.status='published'
+                  AND NOT EXISTS (SELECT 1 FROM lesson_progress lp WHERE lp.lesson_id=l.id AND lp.user_id=?)
+                ORDER BY l.position,l.id LIMIT 1''', (item['id'], user_id)).fetchone()
+        enrolled.append(item)
+
+    unfinished = [x for x in enrolled if x['lesson_count'] and x['completed_count'] < x['lesson_count']]
+    # Prefer the course the learner worked on most recently; if none, choose the first accessible course.
+    continue_course = unfinished[0] if unfinished else None
+    preferred_subjects = {x['subject'] for x in enrolled if x.get('subject')}
+    public_courses = c.execute('''SELECT c.id,c.title,c.subject,c.level,c.summary,c.teacher_id
+        FROM courses c WHERE c.status='published' AND COALESCE(c.is_hidden,0)=0
+          AND NOT EXISTS (SELECT 1 FROM enrollments e WHERE e.course_id=c.id AND e.user_id=?)
+        ORDER BY c.subject,c.title LIMIT 50''', (user_id,)).fetchall()
+    suggestions = [dict(r) for r in public_courses]
+    suggestions.sort(key=lambda item: (0 if item.get('subject') in preferred_subjects else 1,
+                                       item.get('subject') or '', item.get('title') or ''))
+    suggestions = suggestions[:3]
+
+    assignment_rows = c.execute('''SELECT a.id,a.title,a.due_at,co.title AS course_title
+        FROM assignments a JOIN courses co ON co.id=a.course_id
+        JOIN enrollments e ON e.course_id=co.id AND e.user_id=?
+        LEFT JOIN assignment_submissions sub ON sub.assignment_id=a.id AND sub.user_id=e.user_id
+        WHERE a.status='published' AND co.status='published' AND sub.id IS NULL
+        ORDER BY CASE WHEN a.due_at IS NULL OR a.due_at='' THEN 1 ELSE 0 END,a.due_at,a.id LIMIT 3''',
+        (user_id,)).fetchall()
+    open_assignments = []
+    today = current.date()
+    for row in assignment_rows:
+        item = dict(row)
+        due_raw = str(item.get('due_at') or '').strip()
+        item['due_label'] = 'Date à confirmer'
+        item['is_overdue'] = False
+        if due_raw:
+            item['due_label'] = due_raw[:16].replace('T', ' ')
+            try:
+                parsed_due = datetime.fromisoformat(due_raw.replace('Z', '+00:00'))
+                due_date = parsed_due.date()
+                item['is_overdue'] = due_date < today
+                item['due_label'] = due_date.strftime('%d/%m/%Y')
+            except (TypeError, ValueError):
+                pass
+        open_assignments.append(item)
+
+    tutor_sessions = c.execute('''SELECT ts.id,ts.subject,ts.status,ts.created_at,u.display_name AS tutor_name
+        FROM tutor_sessions ts JOIN users u ON u.id=ts.tutor_id
+        WHERE ts.student_id=? AND ts.status IN ('requested','in_progress','awaiting_confirmation','disputed')
+        ORDER BY CASE ts.status WHEN 'disputed' THEN 0 WHEN 'awaiting_confirmation' THEN 1 WHEN 'in_progress' THEN 2 ELSE 3 END,
+                 ts.created_at DESC LIMIT 3''', (user_id,)).fetchall()
+
+    if open_assignments:
+        next_action = {'title':'Un devoir attend ta réponse',
+                       'body':f"Commence par « {open_assignments[0]['title']} » pour garder ton parcours à jour.",
+                       'label':'Voir mes devoirs', 'url':url_for('assignments'), 'kind':'assignment'}
+    elif continue_course and continue_course.get('next_lesson'):
+        next_action = {'title':'Reprends ton apprentissage',
+                       'body':f"Continue « {continue_course['title']} » avec la prochaine leçon.",
+                       'label':'Continuer la leçon', 'url':url_for('lesson_detail', lesson_id=continue_course['next_lesson']['id']), 'kind':'lesson'}
+    elif tutor_sessions:
+        next_action = {'title':'Fais le point sur ton tutorat',
+                       'body':'Une demande ou une séance avec un tuteur nécessite peut-être une action.',
+                       'label':'Voir mes séances', 'url':url_for('tutor_sessions'), 'kind':'tutoring'}
+    elif not enrolled:
+        next_action = {'title':'Choisis ton premier parcours',
+                       'body':'Demande l’accès aux cours de base ou explore le catalogue pour trouver une matière qui te convient.',
+                       'label':'Commencer', 'url':url_for('course_access'), 'kind':'start'}
+    else:
+        next_action = {'title':'Entretiens tes acquis',
+                       'body':'Choisis un exercice, un laboratoire pratique ou une séance de révision pour continuer à progresser.',
+                       'label':'Explorer les exercices', 'url':url_for('assignments'), 'kind':'practice'}
+
+    return {
+        'weekly_goal': {'target': weekly_goal, 'completed': completed_this_week,
+                        'percent': goal_percent, 'week_start': week_start,
+                        'achieved': completed_this_week >= weekly_goal},
+        'continue_course': continue_course,
+        'learning_suggestions': suggestions,
+        'open_assignments': open_assignments,
+        'learner_tutor_sessions': [dict(r) for r in tutor_sessions],
+        'next_action': next_action,
+    }
+
+
+@app.route('/learning-goal', methods=['POST'])
+@login_required
+def set_learning_goal():
+    if g.user['role'] != 'learner':
+        abort(403)
+    try:
+        target = int(request.form.get('target_lessons', '3'))
+    except (TypeError, ValueError):
+        abort(400)
+    if target not in (1, 2, 3, 5, 7, 10, 14):
+        abort(400)
+    current = datetime.now(timezone.utc)
+    monday = (current.date() - timedelta(days=current.weekday())).isoformat()
+    c = get_db()
+    c.execute('''INSERT INTO learner_weekly_goals(user_id,week_start,target_lessons,created_at,updated_at)
+        VALUES(?,?,?,?,?) ON CONFLICT(user_id,week_start) DO UPDATE SET
+        target_lessons=excluded.target_lessons,updated_at=excluded.updated_at''',
+        (g.user['id'], monday, target, now(), now()))
+    log_action('learner_weekly_goal_updated', 'learning_goal', None, f'target={target}; week={monday}')
+    c.commit()
+    flash('Ton objectif hebdomadaire a été enregistré. Avance à ton rythme : il pourra être ajusté chaque semaine.', 'success')
+    return redirect(url_for('dashboard'))
+
+
 @app.route('/dashboard')
 @login_required
 def dashboard():
@@ -3129,7 +3285,8 @@ def dashboard():
         'to_grade':c.execute("SELECT COUNT(*) FROM assignment_submissions s JOIN assignments a ON a.id=s.assignment_id JOIN courses co ON co.id=a.course_id WHERE co.teacher_id=? AND s.score IS NULL",(g.user['id'],)).fetchone()[0],
         'drafts':c.execute("SELECT COUNT(*) FROM courses WHERE teacher_id=? AND status IN ('draft','pending_review')",(g.user['id'],)).fetchone()[0]
       }
-    return render_template('dashboard.html',courses=courses,stats=stats,pending_users=pending_users,pending_courses=pending_courses,recent=recent,teaching=teaching)
+    learner_context = _learner_dashboard_context(c, g.user['id']) if role == 'learner' else {}
+    return render_template('dashboard.html',courses=courses,stats=stats,pending_users=pending_users,pending_courses=pending_courses,recent=recent,teaching=teaching,**learner_context)
 
 @app.route('/courses')
 @login_required
@@ -7239,6 +7396,199 @@ def owner_control_center():
     }
     return render_template('owner_control_center.html', stats=stats, bot_status=bot_status,
                            database_mode='PostgreSQL' if using_postgres() else 'SQLite (mode local)')
+
+
+@app.route('/help', methods=['GET', 'POST'])
+@login_required
+def help_center():
+    c = get_db()
+    categories = {
+        'technical': 'Problème technique', 'course_access': 'Accès à un cours',
+        'payment': 'Paiement ou portefeuille', 'tutoring': 'Tutorat ou séance',
+        'account': 'Compte et connexion', 'other': 'Autre question',
+    }
+    if request.method == 'POST':
+        category = request.form.get('category', 'other').strip()
+        subject = request.form.get('subject', '').strip()[:120]
+        body = request.form.get('body', '').strip()[:4000]
+        if category not in categories or len(subject) < 4 or len(body) < 10:
+            flash('Choisis une catégorie, un objet précis (4 caractères minimum) et décris le problème en au moins 10 caractères.', 'warning')
+            return redirect(url_for('help_center'))
+        stamp = now()
+        cur = c.execute("INSERT INTO support_tickets(user_id,category,subject,status,created_at,updated_at) VALUES(?,?,?,'open',?,?)",
+                        (g.user['id'], category, subject, stamp, stamp))
+        ticket_id = int(cur.lastrowid)
+        c.execute('INSERT INTO support_ticket_messages(ticket_id,author_id,body,created_at) VALUES(?,?,?,?)',
+                  (ticket_id, g.user['id'], body, stamp))
+        notify_owner_action(c, f'support-ticket:{ticket_id}:new', 'Nouvelle demande d’assistance',
+                            f"{g.user['display_name']} a ouvert une demande « {subject[:120]} » ({categories[category]}).",
+                            url_for('owner_support_tickets'))
+        log_action('support_ticket_created', 'support_ticket', ticket_id, f'category={category}')
+        c.commit()
+        flash('Ta demande a été envoyée. Tu peux suivre son statut et répondre depuis cette page.', 'success')
+        return redirect(url_for('help_center') + f'#ticket-{ticket_id}')
+
+    rows = c.execute('SELECT * FROM support_tickets WHERE user_id=? ORDER BY updated_at DESC,id DESC LIMIT 30',
+                     (g.user['id'],)).fetchall()
+    tickets = []
+    for row in rows:
+        item = dict(row)
+        item['category_label'] = categories.get(item['category'], 'Autre question')
+        item['messages'] = [dict(m) for m in c.execute('''SELECT m.id,m.body,m.created_at,m.author_id,u.display_name,u.role
+            FROM support_ticket_messages m JOIN users u ON u.id=m.author_id
+            WHERE m.ticket_id=? ORDER BY m.id ASC LIMIT 100''', (item['id'],)).fetchall()]
+        tickets.append(item)
+    return render_template('help_center.html', categories=categories, tickets=tickets)
+
+
+@app.route('/help/tickets/<int:ticket_id>/reply', methods=['POST'])
+@login_required
+def help_ticket_reply(ticket_id):
+    c = get_db()
+    ticket = c.execute('SELECT * FROM support_tickets WHERE id=? AND user_id=?', (ticket_id, g.user['id'])).fetchone()
+    if not ticket:
+        abort(404)
+    if ticket['status'] == 'closed':
+        flash('Cette demande est clôturée. Ouvre une nouvelle demande si le problème revient.', 'warning')
+        return redirect(url_for('help_center') + f'#ticket-{ticket_id}')
+    body = request.form.get('body', '').strip()[:4000]
+    if len(body) < 3:
+        flash('Le message doit comporter au moins 3 caractères.', 'warning')
+        return redirect(url_for('help_center') + f'#ticket-{ticket_id}')
+    stamp = now()
+    cur = c.execute('INSERT INTO support_ticket_messages(ticket_id,author_id,body,created_at) VALUES(?,?,?,?)',
+                     (ticket_id, g.user['id'], body, stamp))
+    c.execute("UPDATE support_tickets SET status='open',updated_at=?,resolved_at='' WHERE id=?", (stamp, ticket_id))
+    notify_owner_action(c, f'support-ticket:{ticket_id}:reply:{cur.lastrowid}', 'Nouvelle réponse à une demande d’assistance',
+                        f"{g.user['display_name']} a ajouté un message à la demande #{ticket_id}.",
+                        url_for('owner_support_tickets') + f'#ticket-{ticket_id}')
+    log_action('support_ticket_user_reply', 'support_ticket', ticket_id, 'Message ajouté par le demandeur')
+    c.commit()
+    flash('Ton message a été ajouté à la demande.', 'success')
+    return redirect(url_for('help_center') + f'#ticket-{ticket_id}')
+
+
+@app.route('/help/tickets/<int:ticket_id>/close', methods=['POST'])
+@login_required
+def help_ticket_close(ticket_id):
+    c = get_db()
+    ticket = c.execute('SELECT id,status FROM support_tickets WHERE id=? AND user_id=?', (ticket_id, g.user['id'])).fetchone()
+    if not ticket:
+        abort(404)
+    if ticket['status'] != 'closed':
+        stamp = now()
+        c.execute("UPDATE support_tickets SET status='closed',updated_at=?,closed_at=? WHERE id=?", (stamp, stamp, ticket_id))
+        log_action('support_ticket_closed_by_user', 'support_ticket', ticket_id, 'Clôture demandée par l’utilisateur')
+        c.commit()
+        flash('Demande clôturée. Merci de nous avoir contactés.', 'success')
+    return redirect(url_for('help_center') + f'#ticket-{ticket_id}')
+
+
+@app.route('/owner/support', methods=['GET'])
+@roles_required('owner')
+def owner_support_tickets():
+    c = get_db()
+    status_filter = request.args.get('status', 'active').strip()
+    if status_filter not in ('active', 'open', 'in_progress', 'resolved', 'closed', 'all'):
+        status_filter = 'active'
+    where = ''
+    args = []
+    if status_filter == 'active':
+        where = "WHERE t.status IN ('open','in_progress')"
+    elif status_filter != 'all':
+        where = 'WHERE t.status=?'
+        args.append(status_filter)
+    rows = c.execute(f'''SELECT t.*,u.display_name AS user_name,u.username,u.role AS user_role
+        FROM support_tickets t JOIN users u ON u.id=t.user_id {where}
+        ORDER BY CASE t.status WHEN 'open' THEN 0 WHEN 'in_progress' THEN 1 WHEN 'resolved' THEN 2 ELSE 3 END,
+                 t.updated_at DESC,t.id DESC LIMIT 100''', tuple(args)).fetchall()
+    labels = {'technical':'Problème technique','course_access':'Accès à un cours','payment':'Paiement ou portefeuille',
+              'tutoring':'Tutorat ou séance','account':'Compte et connexion','other':'Autre question'}
+    tickets = []
+    for row in rows:
+        item = dict(row)
+        item['category_label'] = labels.get(item['category'], 'Autre question')
+        item['messages'] = [dict(m) for m in c.execute('''SELECT m.id,m.body,m.created_at,m.author_id,u.display_name,u.role
+            FROM support_ticket_messages m JOIN users u ON u.id=m.author_id
+            WHERE m.ticket_id=? ORDER BY m.id ASC LIMIT 100''', (item['id'],)).fetchall()]
+        tickets.append(item)
+    counts = {key: int(c.execute('SELECT COUNT(*) FROM support_tickets WHERE status=?', (key,)).fetchone()[0])
+              for key in ('open','in_progress','resolved','closed')}
+    return render_template('owner_support.html', tickets=tickets, status_filter=status_filter, counts=counts)
+
+
+@app.route('/owner/support/<int:ticket_id>', methods=['POST'])
+@roles_required('owner')
+def owner_support_update(ticket_id):
+    c = get_db()
+    ticket = c.execute('SELECT * FROM support_tickets WHERE id=?', (ticket_id,)).fetchone()
+    if not ticket:
+        abort(404)
+    reply = request.form.get('reply', '').strip()[:4000]
+    status = request.form.get('status', ticket['status']).strip()
+    if status not in ('open','in_progress','resolved','closed'):
+        abort(400)
+    stamp = now()
+    if reply:
+        cur = c.execute('INSERT INTO support_ticket_messages(ticket_id,author_id,body,created_at) VALUES(?,?,?,?)',
+                         (ticket_id, g.user['id'], reply, stamp))
+        create_notification(c, ticket['user_id'], 'support_reply', 'Réponse à ta demande d’assistance',
+                            f"Le propriétaire a répondu à la demande #{ticket_id}. Ouvre le Centre d’aide pour lire le message.",
+                            url_for('help_center') + f'#ticket-{ticket_id}', f'support-ticket:{ticket_id}:owner-reply:{cur.lastrowid}')
+    resolved_at = stamp if status == 'resolved' else ((ticket['resolved_at'] or '') if status == 'closed' else '')
+    closed_at = stamp if status == 'closed' else ''
+    if status != ticket['status'] and not reply:
+        status_labels = {'open': 'ouverte', 'in_progress': 'en cours de traitement', 'resolved': 'marquée comme résolue', 'closed': 'clôturée'}
+        create_notification(c, ticket['user_id'], 'support_status', 'Mise à jour de ta demande d’assistance',
+                            f"La demande #{ticket_id} est maintenant {status_labels[status]}.",
+                            url_for('help_center') + f'#ticket-{ticket_id}',
+                            f'support-ticket:{ticket_id}:status:{stamp}:{status}')
+    c.execute('UPDATE support_tickets SET status=?,updated_at=?,resolved_at=?,closed_at=? WHERE id=?',
+              (status, stamp, resolved_at, closed_at, ticket_id))
+    log_action('support_ticket_updated', 'support_ticket', ticket_id, f'status={status}; reply={bool(reply)}')
+    c.commit()
+    flash('Demande mise à jour et suivi enregistré.', 'success')
+    return redirect(url_for('owner_support_tickets', status='all') + f'#ticket-{ticket_id}')
+
+
+@app.route('/owner/retention')
+@roles_required('owner')
+def owner_retention():
+    c = get_db()
+    current = datetime.now(timezone.utc)
+    seven_days = (current - timedelta(days=7)).isoformat(timespec='seconds')
+    thirty_days = (current - timedelta(days=30)).isoformat(timespec='seconds')
+    seven_date = (current.date() - timedelta(days=7)).isoformat()
+    thirty_date = (current.date() - timedelta(days=30)).isoformat()
+    metrics = {
+        'approved_users': int(c.execute("SELECT COUNT(*) FROM users WHERE status='approved' AND role IN ('learner','teacher')").fetchone()[0]),
+        'new_users_7d': int(c.execute("SELECT COUNT(*) FROM users WHERE created_at>=? AND role IN ('learner','teacher')", (seven_date,)).fetchone()[0]),
+        'active_users_7d': int(c.execute("SELECT COUNT(DISTINCT p.user_id) FROM user_presence p JOIN users u ON u.id=p.user_id WHERE u.status='approved' AND u.role IN ('learner','teacher') AND p.last_seen_at>=?", (seven_days,)).fetchone()[0]),
+        'active_users_30d': int(c.execute("SELECT COUNT(DISTINCT p.user_id) FROM user_presence p JOIN users u ON u.id=p.user_id WHERE u.status='approved' AND u.role IN ('learner','teacher') AND p.last_seen_at>=?", (thirty_days,)).fetchone()[0]),
+        'onboarding_done': int(c.execute("SELECT COUNT(*) FROM users WHERE status='approved' AND role IN ('learner','teacher') AND onboarding_completed_at IS NOT NULL AND onboarding_completed_at<>''").fetchone()[0]),
+        'learners_total': int(c.execute("SELECT COUNT(*) FROM users WHERE status='approved' AND role='learner'").fetchone()[0]),
+        'learners_activated': int(c.execute("SELECT COUNT(DISTINCT u.id) FROM users u WHERE u.status='approved' AND u.role='learner' AND (EXISTS(SELECT 1 FROM lesson_progress lp WHERE lp.user_id=u.id) OR EXISTS(SELECT 1 FROM attempts a WHERE a.user_id=u.id AND a.status<>'in_progress'))").fetchone()[0]),
+        'lessons_completed_7d': int(c.execute("SELECT COUNT(*) FROM lesson_progress WHERE completed_at>=?", (seven_days,)).fetchone()[0]),
+        'learners_learning_7d': int(c.execute("SELECT COUNT(DISTINCT lp.user_id) FROM lesson_progress lp JOIN users u ON u.id=lp.user_id WHERE u.status='approved' AND u.role='learner' AND lp.completed_at>=?", (seven_days,)).fetchone()[0]),
+        'open_tutor_requests': int(c.execute("SELECT COUNT(*) FROM tutor_sessions WHERE status IN ('requested','in_progress','awaiting_confirmation','disputed')").fetchone()[0]),
+        'ungraded_submissions': int(c.execute("SELECT COUNT(*) FROM assignment_submissions WHERE score IS NULL").fetchone()[0]),
+        'open_support_tickets': int(c.execute("SELECT COUNT(*) FROM support_tickets WHERE status IN ('open','in_progress')").fetchone()[0]),
+    }
+    metrics['onboarding_percent'] = int(round(metrics['onboarding_done'] * 100 / metrics['approved_users'])) if metrics['approved_users'] else 0
+    metrics['learner_activation_percent'] = int(round(metrics['learners_activated'] * 100 / metrics['learners_total'])) if metrics['learners_total'] else 0
+    subject_activity = c.execute('''SELECT co.subject,COUNT(*) AS completions
+        FROM lesson_progress lp JOIN lessons l ON l.id=lp.lesson_id JOIN courses co ON co.id=l.course_id
+        WHERE lp.completed_at>=? GROUP BY co.subject ORDER BY COUNT(*) DESC,co.subject LIMIT 8''', (seven_days,)).fetchall()
+    daily_activity = []
+    for days_ago in range(6, -1, -1):
+        day = current.date() - timedelta(days=days_ago)
+        day_start = day.isoformat() + 'T00:00:00+00:00'
+        day_end = (day + timedelta(days=1)).isoformat() + 'T00:00:00+00:00'
+        total = int(c.execute('SELECT COUNT(*) FROM lesson_progress WHERE completed_at>=? AND completed_at<?', (day_start, day_end)).fetchone()[0])
+        daily_activity.append({'label': day.strftime('%d/%m'), 'completions': total})
+    return render_template('owner_retention.html', metrics=metrics, subject_activity=subject_activity,
+                           daily_activity=daily_activity, generated_at=now(),
+                           period_start=seven_date, period_30_start=thirty_date)
 
 
 @app.route('/api/owner/live-feed')

@@ -447,3 +447,20 @@
 ## Étape 8 — Navigation Retour (2026-10-22)
 - Le bouton Retour s'appuie sur une pile de navigation par onglet et non uniquement sur le tableau de bord.
 - Sécurisation des destinations locales et conservation du jeton de session d'onglet.
+
+## 1.6.1 — Parcours utilisateur & fidélisation (22 octobre 2026)
+- Tableau de bord élève personnalisé : prochaine action, reprise des cours, devoirs et séances de tutorat.
+- Objectifs hebdomadaires persistants avec suivi des leçons terminées.
+- Suggestions de cours publiés adaptées aux matières déjà suivies.
+- Nouveau tableau propriétaire `/owner/retention` pour analyser l'activation, la présence et l'activité pédagogique de manière agrégée.
+- Styles adaptatifs pour mobile et mode sombre.
+
+
+## Fidélisation utilisateurs — mise à jour cumulative
+
+- Tableau de bord élève axé sur la prochaine action, les objectifs hebdomadaires, la reprise de cours, les devoirs à rendre et les cours recommandés.
+- Raccourcis et parcours d’action pour les tuteurs, avec suivi des séances et des demandes.
+- Nouvel espace Centre d’aide : demandes privées, réponses en fil de discussion, statut suivi par l’utilisateur et notifications au propriétaire.
+- File de traitement propriétaire accessible depuis le centre de commandement, avec filtres, réponse directe et indicateurs des demandes ouvertes sur la page Fidélisation & activité.
+- Styles responsive et prise en charge du thème sombre pour l’assistance.
+- Limite de validation : tests statiques/Jinja et compilation Python réalisés ; tests d’intégration Flask et test navigateur réel restent à effectuer avant ouverture publique.
