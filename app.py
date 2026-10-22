@@ -409,6 +409,17 @@ def init_db():
       reviewed_by INTEGER REFERENCES users(id), reviewed_at TEXT, granted_amount INTEGER NOT NULL DEFAULT 0 CHECK(granted_amount>=0),
       decision_note TEXT DEFAULT '', created_at TEXT NOT NULL);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_token_requests_one_pending ON token_requests(requester_id) WHERE status='pending';
+    CREATE TABLE IF NOT EXISTS token_transfers(
+      id INTEGER PRIMARY KEY,
+      sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      amount INTEGER NOT NULL CHECK(amount BETWEEN 1 AND 1000000),
+      note TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'completed' CHECK(status IN ('completed','reversed')),
+      created_at TEXT NOT NULL,
+      CHECK(sender_id<>recipient_id));
+    CREATE INDEX IF NOT EXISTS idx_token_transfers_sender ON token_transfers(sender_id,created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_token_transfers_recipient ON token_transfers(recipient_id,created_at DESC);
     CREATE TABLE IF NOT EXISTS notification_preferences(user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
       browser_enabled INTEGER NOT NULL DEFAULT 1, direct_enabled INTEGER NOT NULL DEFAULT 1, community_enabled INTEGER NOT NULL DEFAULT 1);
     CREATE TABLE IF NOT EXISTS push_subscriptions(
@@ -718,7 +729,7 @@ def init_db():
     # Enforce case-insensitive usernames on PostgreSQL too (registration normalizes to lowercase).
     conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_casefold ON users(LOWER(username))')
     conn.executemany('INSERT OR IGNORE INTO app_settings(key,value) VALUES(?,?)', [
-      ('commercial_mode','0'),('token_price_fcfa','100'),('orange_money_number','54513398'),
+      ('commercial_mode','1'),('token_price_fcfa','100'),('orange_money_number','54513398'),
       ('student_exchange_fee_percent','0'),('tutor_exchange_fee_percent','5'),
       ('commercial_commission_percent','0'),('permanent_course_publication_fee_tokens','10'),
       ('default_course_grant_count','3'),('course_submission_cost','10'),('tutor_session_room_retention_hours','72'),('tutor_session_evaluation_min_questions','5'),('tutor_session_homework_min_questions','10'),('tutor_session_presence_min_percent','30'),
@@ -2947,8 +2958,9 @@ def courses():
 def course_detail(course_id):
     c=get_db(); course=c.execute('SELECT c.*,u.display_name AS teacher_name FROM courses c JOIN users u ON u.id=c.teacher_id WHERE c.id=?',(course_id,)).fetchone()
     if not course: abort(404)
-    if (course['status']!='published' or course['is_hidden']) and g.user['role'] not in ('owner','admin') and not (course['teacher_id']==g.user['id'] and course['status']!='published'): abort(404)
     accessible=can_access_course(course)
+    # A course hidden/withdrawn from sale remains available to students who already bought it.
+    if (course['status']!='published' or course['is_hidden']) and g.user['role'] not in ('owner','admin') and not (course['teacher_id']==g.user['id'] and course['status']!='published') and not accessible: abort(404)
     listing=c.execute('SELECT * FROM permanent_course_listings WHERE course_id=? AND active=1',(course_id,)).fetchone()
     lessons=c.execute("SELECT * FROM lessons WHERE course_id=? AND status='published' ORDER BY position,id",(course_id,)).fetchall() if accessible else []
     quizzes=c.execute("SELECT * FROM quizzes WHERE course_id=? AND status='published' ORDER BY id",(course_id,)).fetchall() if accessible else []
@@ -3007,6 +3019,13 @@ def edit_course(course_id):
     read_only_review = bool(g.user['role']=='admin' and admin_has_permission('review_courses') and not admin_has_permission('manage_courses'))
     if not can_manage_course(course) and not (read_only_review and request.method=='GET'): abort(403)
     permanently_listed=c.execute('SELECT 1 FROM permanent_course_listings WHERE course_id=? AND active=1',(course_id,)).fetchone() is not None
+    sold_count=c.execute('SELECT COUNT(*) FROM permanent_course_sales WHERE course_id=?',(course_id,)).fetchone()[0]
+    if g.user['role']=='teacher' and course['status']=='published':
+        if request.method=='POST':
+            flash('Un cours validé est verrouillé et ne peut plus être modifié par le tuteur. Contacte le propriétaire pour demander une correction ou un retrait.', 'warning')
+            return redirect(url_for('my_courses'))
+        # Existing approved courses are viewable in read-only mode; the form template uses this flag.
+        read_only_review = True
     if request.method=='POST' and permanently_listed and g.user['role']=='teacher':
         flash('Ce cours permanent ne peut plus être retiré ou repasser en brouillon. Utilise la gestion des prix si le délai de trois jours est écoulé.','warning')
         return redirect(url_for('my_courses'))
@@ -4037,16 +4056,58 @@ def suspend_user(user_id):
 def review_course(course_id):
     action=request.form.get('decision'); c=get_db(); course=c.execute('SELECT * FROM courses WHERE id=?',(course_id,)).fetchone()
     if not course: abort(404)
+    if course['status'] != 'pending_review':
+        flash('Cette soumission n’est plus en attente. Recharge la page avant toute nouvelle décision.', 'warning')
+        return redirect(url_for('admin')+'#soumissions')
     if action=='publish':
-        if not c.execute('SELECT 1 FROM lessons WHERE course_id=?',(course_id,)).fetchone(): flash('Impossible de publier sans leçon.', 'danger'); return redirect(url_for('admin'))
-        video=c.execute("SELECT status FROM shared_media_assets WHERE id=? AND context_type='course_video'",(course['preview_video_asset_id'],)).fetchone() if course['preview_video_asset_id'] else None
-        if not video or video['status']!='certified':
-            flash('Avant la publication, le cours doit avoir une vidéo de présentation téléversée puis certifiée par le propriétaire dans la section « Vérification photos & vidéos ».', 'danger'); return redirect(url_for('admin'))
-        c.execute("UPDATE courses SET status='published',published_at=?,reviewed_by=?,reviewed_at=?,updated_at=? WHERE id=?",(now(),g.user['id'],now(),now(),course_id)); award_xp(course['teacher_id'],30,'course_published','course',course_id); award_profile_badge(course['teacher_id'],'course_author','Auteur de cours','A fait valider au moins un cours sur le campus.'); log_action('course_approved','course',course_id,course['title']); flash('Cours publié. La vidéo de présentation est certifiée ; le tuteur reçoit 30 XP de contribution.', 'success')
+        if not c.execute('SELECT 1 FROM lessons WHERE course_id=?',(course_id,)).fetchone():
+            flash('Impossible de publier sans leçon.', 'danger'); return redirect(url_for('admin')+'#soumissions')
+        video=c.execute("SELECT * FROM shared_media_assets WHERE id=? AND context_type='course_video'",(course['preview_video_asset_id'],)).fetchone() if course['preview_video_asset_id'] else None
+        if not video or video['status']=='rejected' or not (UPLOADS/video['stored_name']).is_file():
+            flash('La vidéo de présentation doit être présente et ne pas avoir été refusée.', 'danger'); return redirect(url_for('admin')+'#soumissions')
+        # Course review and certification of course-attached media are one operation.
+        # This does not certify unrelated chat, group, or workspace uploads.
+        media_ids={video['id']}
+        for row in c.execute('SELECT asset_id FROM resources WHERE course_id=? AND asset_id IS NOT NULL',(course_id,)).fetchall():
+            media_ids.add(row['asset_id'])
+        for row in c.execute("SELECT id FROM shared_media_assets WHERE context_type='course_resource' AND context_id IN (SELECT id FROM resources WHERE course_id=?)",(course_id,)).fetchall():
+            media_ids.add(row['id'])
+        for asset_id in media_ids:
+            asset=c.execute('SELECT * FROM shared_media_assets WHERE id=?',(asset_id,)).fetchone()
+            if not asset or asset['status']=='rejected':
+                c.rollback(); flash('Un média lié au cours a été refusé ou est introuvable. Corrige ce média avant de valider le cours.', 'danger'); return redirect(url_for('admin')+'#soumissions')
+            if not (UPLOADS/asset['stored_name']).is_file():
+                c.rollback(); flash(f'Le fichier « {asset["original_name"]} » est absent du stockage. Le cours n’a pas été publié.', 'danger'); return redirect(url_for('admin')+'#soumissions')
+        stamp=now()
+        for asset_id in media_ids:
+            c.execute("UPDATE shared_media_assets SET status='certified',certification_label='Certifié lors de l’examen du cours',review_note='Examiné dans le cadre de la validation du cours.',reviewed_by=?,reviewed_at=? WHERE id=?",(g.user['id'],stamp,asset_id))
+        c.execute("UPDATE courses SET status='published',published_at=?,reviewed_by=?,reviewed_at=?,updated_at=? WHERE id=? AND status='pending_review'",(stamp,g.user['id'],stamp,stamp,course_id))
+        if c.execute('SELECT changes()').fetchone()[0] != 1:
+            c.rollback(); flash('La soumission a changé d’état. Aucun changement n’a été conservé.', 'warning'); return redirect(url_for('admin')+'#soumissions')
+        award_xp(course['teacher_id'],30,'course_published','course',course_id); award_profile_badge(course['teacher_id'],'course_author','Auteur de cours','A fait valider au moins un cours sur le campus.')
+        create_notification(c,course['teacher_id'],'course_review_approved','Cours validé',f'Le cours « {course["title"]} » est publié. {len(media_ids)} média(s) attaché(s) ont été certifiés dans le même examen.',url_for('course_detail',course_id=course_id),f'course-review-approved:{course_id}')
+        log_action('course_approved','course',course_id,course['title']+f'; médias certifiés={len(media_ids)}')
+        flash(f'Cours publié. Examen et certification des {len(media_ids)} média(s) liés effectués ensemble. Le tuteur reçoit 30 XP.', 'success')
     elif action=='reject':
-        c.execute("UPDATE courses SET status='rejected',reviewed_by=?,reviewed_at=?,updated_at=? WHERE id=?",(g.user['id'],now(),now(),course_id)); log_action('course_rejected','course',course_id,course['title']); flash('Cours refusé ; le tuteur peut le modifier puis le resoumettre.', 'info')
+        stamp=now()
+        c.execute("UPDATE courses SET status='rejected',reviewed_by=?,reviewed_at=?,updated_at=? WHERE id=? AND status='pending_review'",(g.user['id'],stamp,stamp,course_id))
+        # Refund the latest unrefunded submission fee for this course, once only.
+        fee=c.execute("SELECT id,user_id,amount,created_at FROM token_ledger WHERE reference_type='course' AND reference_id=? AND amount<0 AND reason LIKE 'course_submission_fee%' ORDER BY id DESC LIMIT 1",(course_id,)).fetchone()
+        refunded=False
+        if fee:
+            later_refund=c.execute("SELECT 1 FROM token_ledger WHERE reference_type='course' AND reference_id=? AND user_id=? AND reason='course_submission_refund' AND id>? LIMIT 1",(course_id,fee['user_id'],fee['id'])).fetchone()
+            if not later_refund:
+                amount=abs(int(fee['amount']))
+                if amount:
+                    c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(amount,fee['user_id']))
+                    c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(fee['user_id'],amount,'course_submission_refund','course',course_id,stamp))
+                    record_platform_event(c,f'course-submission-refund:{fee["id"]}','course_submission_refund','course',course_id,fee['user_id'],tokens_delta=amount,description=f'Remboursement automatique des frais de soumission après refus du cours #{course_id}.')
+                    refunded=True
+        create_notification(c,course['teacher_id'],'course_review_rejected','Cours refusé',f'Le cours « {course["title"]} » a été refusé. '+('Les frais de soumission ont été remboursés automatiquement.' if refunded else 'Tu peux corriger le cours puis le soumettre à nouveau.'),url_for('my_courses'),f'course-review-rejected:{course_id}:{stamp}')
+        log_action('course_rejected','course',course_id,course['title']+('; frais remboursés' if refunded else '; aucun frais à rembourser'))
+        flash('Cours refusé. '+('Les frais de soumission ont été remboursés automatiquement.' if refunded else 'Le tuteur peut corriger le cours puis le resoumettre.'), 'success' if refunded else 'info')
     else: abort(400)
-    c.commit(); return redirect(url_for('admin'))
+    c.commit(); return redirect(url_for('admin')+'#soumissions')
 
 @app.route('/admin/enrollments', methods=['GET','POST'])
 @admin_permission_required('manage_enrollments')
@@ -6483,6 +6544,106 @@ def owner_system_check():
         generated_at=now(),failed=sum(not x['ok'] for x in checks))
 
 
+def _owner_reset_database(c):
+    """Remove operational data while retaining the owner identity and site settings."""
+    preserved = {'users', 'app_settings'}
+    if using_postgres():
+        rows = c.execute("SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename NOT LIKE 'pg_%' AND tablename NOT LIKE 'sql_%'").fetchall()
+        tables = sorted({str(row['tablename']) for row in rows if str(row['tablename']) not in preserved})
+        if tables:
+            # All operational tables are truncated together so their internal foreign
+            # keys are handled as a set; users and app_settings are deliberately absent.
+            quoted = ', '.join('"' + name.replace('"', '""') + '"' for name in tables)
+            c.execute('TRUNCATE TABLE ' + quoted + ' RESTART IDENTITY')
+    else:
+        c.commit()
+        c.execute('PRAGMA foreign_keys=OFF')
+        rows = c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
+        tables = sorted({str(row['name']) for row in rows if str(row['name']) not in preserved})
+        try:
+            for name in tables:
+                safe_name = name.replace('"', '""')
+                c.execute('DELETE FROM "' + safe_name + '"')
+            sequence_exists = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'").fetchone()
+            if sequence_exists:
+                c.execute("DELETE FROM sqlite_sequence")
+            c.commit()
+        finally:
+            c.execute('PRAGMA foreign_keys=ON')
+    c.commit()
+    return len(tables)
+
+
+def _purge_reset_media_files():
+    """Delete uploaded content without deleting the configured storage directories."""
+    removed = 0
+    for root in (UPLOADS, PRIVATE_UPLOADS):
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            for path in root.rglob('*'):
+                if path.is_file() or path.is_symlink():
+                    try:
+                        path.unlink()
+                        removed += 1
+                    except OSError as exc:
+                        app.logger.warning('Impossible de supprimer un média de réinitialisation (%s)', type(exc).__name__)
+            for path in sorted((item for item in root.rglob('*') if item.is_dir()), key=lambda item: len(item.parts), reverse=True):
+                try:
+                    path.rmdir()
+                except OSError:
+                    pass
+        except OSError as exc:
+            app.logger.warning('Répertoire média inaccessible pendant la réinitialisation (%s)', type(exc).__name__)
+    return removed
+
+
+@app.route('/owner/reset-campus', methods=['GET', 'POST'])
+@roles_required('owner')
+def owner_reset_campus():
+    if request.method == 'POST':
+        configured_pin = os.environ.get('VAGABOND_OWNER_REGISTRATION_PIN', '').strip()
+        supplied_pin = request.form.get('owner_code', '').strip()
+        confirmation = request.form.get('confirmation', '').strip()
+        if not configured_pin:
+            flash('Réinitialisation bloquée : VAGABOND_OWNER_REGISTRATION_PIN doit être configuré dans les variables secrètes de l’hébergement.', 'danger')
+            return redirect(url_for('owner_reset_campus'))
+        if not supplied_pin or not secrets.compare_digest(supplied_pin, configured_pin):
+            flash('Le code propriétaire est incorrect. Aucune donnée n’a été supprimée.', 'danger')
+            return redirect(url_for('owner_reset_campus'))
+        if confirmation != 'REINITIALISER LE CAMPUS':
+            flash('Confirmation incorrecte. Recopie exactement « REINITIALISER LE CAMPUS » pour continuer.', 'warning')
+            return redirect(url_for('owner_reset_campus'))
+        c = get_db()
+        owner_id = int(g.user['id'])
+        # Ensure this is the unique, approved owner identity before destructive work.
+        owner_count = int(c.execute("SELECT COUNT(*) FROM users WHERE role='owner' AND status='approved'").fetchone()[0])
+        if owner_count != 1:
+            flash('Réinitialisation annulée : le système doit avoir exactement un compte propriétaire approuvé.', 'danger')
+            return redirect(url_for('owner_reset_campus'))
+        try:
+            c.commit()
+            table_count = _owner_reset_database(c)
+            files_removed = _purge_reset_media_files()
+            # The owner row and app_settings remain intact; revoke all old sessions,
+            # then create a minimal audit entry for the reset itself.
+            try:
+                c.execute("INSERT INTO activity_log(actor_id, action, object_type, object_id, details, created_at) VALUES(?, 'owner_campus_reset', 'system', 0, ?, ?)",
+                          (owner_id, f'Reinitialisation globale; {table_count} tables opérationnelles vidées; {files_removed} fichiers média supprimés.', now()))
+                c.commit()
+            except Exception:
+                c.rollback()
+            session.clear()
+            flash('Réinitialisation terminée. Le compte propriétaire et les paramètres du site ont été conservés. Reconnecte-toi pour repartir sur une base propre.', 'success')
+            return redirect(url_for('login'))
+        except Exception as exc:
+            try: c.rollback()
+            except Exception: pass
+            app.logger.exception('Échec de la réinitialisation globale du campus')
+            flash('La réinitialisation a échoué avant sa confirmation finale. Vérifie les journaux du serveur avant de recommencer.', 'danger')
+            return redirect(url_for('owner_reset_campus'))
+    return render_template('owner_reset_campus.html')
+
+
 @app.route('/owner/control-center')
 @roles_required('owner')
 def owner_control_center():
@@ -6802,9 +6963,60 @@ def wallet():
     payments=c.execute('SELECT * FROM token_payment_requests WHERE user_id=? ORDER BY id DESC LIMIT 40',(g.user['id'],)).fetchall()
     cashouts=c.execute('SELECT * FROM cashout_requests WHERE user_id=? ORDER BY id DESC LIMIT 40',(g.user['id'],)).fetchall()
     ledger=c.execute('SELECT * FROM token_ledger WHERE user_id=? ORDER BY id DESC LIMIT 50',(g.user['id'],)).fetchall()
+    transfers=c.execute('''SELECT t.*,su.username AS sender_username,su.display_name AS sender_name,
+        ru.username AS recipient_username,ru.display_name AS recipient_name
+        FROM token_transfers t JOIN users su ON su.id=t.sender_id JOIN users ru ON ru.id=t.recipient_id
+        WHERE t.sender_id=? OR t.recipient_id=? ORDER BY t.id DESC LIMIT 50''',(g.user['id'],g.user['id'])).fetchall()
     fee=float(setting_value('student_exchange_fee_percent','0') if g.user['role']=='learner' else setting_value('tutor_exchange_fee_percent','5'))
     offers=[]
-    return render_template('wallet.html',payments=payments,cashouts=cashouts,ledger=ledger,exchange_fee=fee)
+    return render_template('wallet.html',payments=payments,cashouts=cashouts,ledger=ledger,exchange_fee=fee,transfers=transfers)
+
+@app.route('/wallet/transfer', methods=['POST'])
+@commerce_required
+def transfer_tokens():
+    if g.user['role'] not in ('learner','teacher'):
+        abort(403)
+    c=get_db()
+    recipient_name=request.form.get('recipient_username','').strip()[:80]
+    note=request.form.get('note','').strip()[:240]
+    try:
+        amount=int(request.form.get('tokens','0'))
+    except (TypeError,ValueError):
+        abort(400)
+    if not 1 <= amount <= 1000000:
+        flash('Le transfert doit être compris entre 1 et 1 000 000 jetons.','danger')
+        return redirect(url_for('wallet'))
+    if not recipient_name:
+        flash('Indique le nom d’utilisateur exact du destinataire.','danger')
+        return redirect(url_for('wallet'))
+    try:
+        c.execute('BEGIN IMMEDIATE')
+        sender=c.execute('SELECT id,token_balance,wallet_frozen,account_archived FROM users WHERE id=?',(g.user['id'],)).fetchone()
+        recipient=c.execute("SELECT id,username,display_name,role,status,account_archived FROM users WHERE lower(username)=lower(?)",(recipient_name,)).fetchone()
+        if not sender or not recipient or recipient['id']==g.user['id'] or recipient['role'] not in ('learner','teacher') or recipient['status']!='approved' or int(recipient['account_archived'] or 0):
+            c.rollback(); flash('Destinataire introuvable, indisponible ou non autorisé. Vérifie son nom d’utilisateur.','danger'); return redirect(url_for('wallet'))
+        restriction=wallet_restriction(c,g.user['id'])
+        if restriction:
+            c.rollback(); flash(restriction,'danger'); return redirect(url_for('wallet'))
+        if int(sender['token_balance'] or 0)<amount:
+            c.rollback(); flash('Solde insuffisant pour effectuer ce transfert.','danger'); return redirect(url_for('wallet'))
+        # Every balance mutation, transfer record, ledger entry and notification is committed atomically.
+        debit=c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=? AND token_balance>=?',(amount,g.user['id'],amount))
+        if debit.rowcount != 1:
+            c.rollback(); flash('Le solde a changé. Recharge le portefeuille puis réessaie.','warning'); return redirect(url_for('wallet'))
+        c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(amount,recipient['id']))
+        cur=c.execute('INSERT INTO token_transfers(sender_id,recipient_id,amount,note,status,created_at) VALUES(?,?,?,?,?,?)',(g.user['id'],recipient['id'],amount,note,'completed',now()))
+        transfer_id=cur.lastrowid
+        c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(g.user['id'],-amount,'token_transfer_sent','token_transfer',transfer_id,now()))
+        c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(recipient['id'],amount,'token_transfer_received','token_transfer',transfer_id,now()))
+        create_notification(c,recipient['id'],'wallet_transfer_received','Jetons reçus',f'{g.user["display_name"]} t’a transféré {amount} jeton(s).',url_for('wallet'),f'token-transfer-received:{transfer_id}')
+        create_notification(c,g.user['id'],'wallet_transfer_sent','Transfert effectué',f'Tu as transféré {amount} jeton(s) à {recipient["display_name"]}.',url_for('wallet'),f'token-transfer-sent:{transfer_id}')
+        log_action('token_transfer_completed','token_transfer',transfer_id,f'destinataire={recipient["username"]}; montant={amount}')
+        c.commit()
+        flash(f'Transfert confirmé : {amount} jeton(s) envoyé(s) à {recipient["display_name"]}.','success')
+    except sqlite3.Error:
+        c.rollback(); flash('Le transfert a échoué sans validation. Vérifie le solde et réessaie.','danger')
+    return redirect(url_for('wallet'))
 
 @app.route('/wallet/token-order', methods=['POST'])
 @commerce_required
@@ -8841,6 +9053,8 @@ def buy_permanent_course(course_id):
     try:
         c.execute('BEGIN IMMEDIATE')
         item=c.execute("SELECT l.*,c.title,c.status AS course_status,u.status AS tutor_status,p.status AS profile_status,d.status AS document_status FROM permanent_course_listings l JOIN courses c ON c.id=l.course_id JOIN users u ON u.id=l.tutor_id JOIN tutor_profiles p ON p.user_id=u.id JOIN tutor_private_documents d ON d.tutor_id=u.id WHERE l.course_id=? AND l.active=1",(course_id,)).fetchone()
+        if setting_int('commercial_mode',0)!=1:
+            c.rollback(); flash('Les achats de cours sont temporairement désactivés par le propriétaire.', 'warning'); return redirect(url_for('course_detail',course_id=course_id))
         if not item or item['course_status']!='published' or item['tutor_status']!='approved' or item['profile_status']!='approved' or item['document_status']!='approved': c.rollback(); abort(404)
         if item['tutor_id']==g.user['id']: c.rollback(); abort(400)
         if c.execute('SELECT 1 FROM permanent_course_sales WHERE course_id=? AND student_id=?',(course_id,g.user['id'])).fetchone(): c.rollback(); flash('Ce cours est déjà dans ton espace.','info'); return redirect(url_for('courses'))

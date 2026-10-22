@@ -10,7 +10,7 @@
   </section>
   <section class="panel auth-panel">
     <h2>{{ 'Créer un compte' if mode=='register' else 'Connexion' }}</h2>
-    <p class="muted">{{ 'Choisis le type de compte qui correspond à ton utilisation du campus.' if mode=='register' else 'Connecte-toi avec ton identifiant et ton mot de passe.' }}</p>
+    <p class="muted">{{ 'Choisis le type de compte qui correspond à ton utilisation du campus.' if mode=='register' else 'Connecte-toi avec ton identifiant et ton mot de passe.' }}</p>{% if mode!='register' %}<p class="fineprint">Pour ta sécurité, chaque onglet authentifié est lié à sa session. Un lien partagé ouvre la page demandée, pas le compte de la personne qui l’a envoyé. Après connexion, garde les liens de navigation de cet onglet.</p>{% endif %}
     <form method="post"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><input type="hidden" name="tab_nonce" value="">
       {% if mode=='register' %}<label>Nom complet ou nom affiché<input name="display_name" required minlength="2" maxlength="80" autocomplete="name"></label>{% endif %}
       <label>Identifiant<input name="username" required minlength="3" maxlength="32" autocomplete="username"></label>

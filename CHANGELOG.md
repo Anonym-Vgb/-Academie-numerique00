@@ -421,3 +421,19 @@
 - Un règlement anticipé ou basé sur des questionnaires incomplets requiert une dérogation explicite et un motif journalisé.
 - Fin du créneau entièrement automatique : fermeture du salon et des appels, libération des ressources, génération d’un rapport préliminaire et ouverture des questionnaires privés Oui/Non.
 - Retrait de l’action « Je termine » pour élève et tuteur ; correction d’une boucle potentielle de rechargement à échéance.
+
+
+## Étape 4 — Sessions et onglets (2026-10-22)
+- Documente les contrôles de session unique, expiration après cinq minutes, jeton d’onglet et interdiction de cache des pages authentifiées.
+- Clarifie l’isolation attendue lorsqu’un lien est partagé.
+- Ajoute un test de contrat statique.
+- Limite connue : plusieurs identités indépendantes simultanées dans deux onglets du même profil navigateur nécessitent une refonte d’authentification par onglet ; ce point n’est pas déclaré terminé.
+
+## Étape 7 — Réinitialisation sécurisée (2026-10-22)
+- Ajout d'un outil de réinitialisation réservé au propriétaire, avec code secret d'environnement et phrase de confirmation explicite.
+- Préservation du compte propriétaire et des paramètres globaux ; purge des données opérationnelles, sessions et médias téléversés.
+- Ajout d'un avertissement irréversibilité et d'un accès depuis le centre de commandement.
+
+## Étape 8 — Navigation Retour (2026-10-22)
+- Le bouton Retour s'appuie sur une pile de navigation par onglet et non uniquement sur le tableau de bord.
+- Sécurisation des destinations locales et conservation du jeton de session d'onglet.

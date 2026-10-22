@@ -866,3 +866,27 @@ h1,h2,h3,strong{font-family:Inter,"Segoe UI",system-ui,sans-serif;letter-spacing
 :root[data-theme="dark"] .status-pending-review { background: #3b3016; color: #f7d98a; }
 :root[data-theme="dark"] .status-approved { background: #12382d; color: #a6f3d0; }
 :root[data-theme="dark"] .status-rejected { background: #3c2027; color: #ffb9c2; }
+
+
+/* Étape 6 — confort visuel jour/nuit et correction des surfaces claires en thème sombre */
+:root{color-scheme:light;--day-paper:#f5f7fa;--day-card:#ffffff;--day-ink:#202938;--day-muted:#5d6878;--day-line:#dce3ec}
+:root:not([data-theme="dark"]){--paper:#f4f6f9;--ink:#202938;--muted:#5d6878;--line:#dce3ec;--white:#fff;--shadow:0 8px 26px rgba(28,42,65,.055)}
+:root:not([data-theme="dark"]) body{background:var(--paper);color:var(--ink)}
+:root:not([data-theme="dark"]) .panel,:root:not([data-theme="dark"]) .stat-card,:root:not([data-theme="dark"]) .course-card,:root:not([data-theme="dark"]) .lesson-page,:root:not([data-theme="dark"]) .question-card,:root:not([data-theme="dark"]) .table-wrap{box-shadow:0 4px 18px rgba(28,42,65,.035)}
+:root:not([data-theme="dark"]) .topbar{background:rgba(248,250,252,.96)}
+:root:not([data-theme="dark"]) input,:root:not([data-theme="dark"]) select,:root:not([data-theme="dark"]) textarea{background:#fff;color:#202938;border-color:#cfd8e4}
+:root:not([data-theme="dark"]) input::placeholder,:root:not([data-theme="dark"]) textarea::placeholder{color:#697586;opacity:1}
+:root[data-theme="dark"]{color-scheme:dark;--paper:#111722;--white:#1b2432;--ink:#edf2fa;--muted:#bdc7d7;--line:#3a465a;--navy:#090f1b;--shadow:0 12px 36px rgba(0,0,0,.28)}
+:root[data-theme="dark"] body,:root[data-theme="dark"] .container,:root[data-theme="dark"] .panel,:root[data-theme="dark"] .stat-card,:root[data-theme="dark"] .course-card,:root[data-theme="dark"] .lesson-page,:root[data-theme="dark"] .question-card,:root[data-theme="dark"] .table-wrap,:root[data-theme="dark"] .empty-state,:root[data-theme="dark"] .feature,:root[data-theme="dark"] .lesson-row,:root[data-theme="dark"] .quiz-row,:root[data-theme="dark"] .conversation-item,:root[data-theme="dark"] .notification-item,:root[data-theme="dark"] .resource-list a,:root[data-theme="dark"] .authoring-tabs a{background-color:#1b2432;color:#edf2fa;border-color:#3a465a}
+:root[data-theme="dark"] .learning-objectives,:root[data-theme="dark"] .notice,:root[data-theme="dark"] .flash,:root[data-theme="dark"] .alert{background:#202e40!important;color:#edf2fa!important;border-color:#465873!important}
+:root[data-theme="dark"] .learning-objectives *,:root[data-theme="dark"] .notice *,:root[data-theme="dark"] .flash *,:root[data-theme="dark"] .alert *{color:inherit}
+:root[data-theme="dark"] .footer,:root[data-theme="dark"] .topbar{background:#111722;color:#edf2fa;border-color:#303b4e}
+:root[data-theme="dark"] .footer a,:root[data-theme="dark"] .topbar a,:root[data-theme="dark"] .topbar nav a{color:#edf2fa}
+:root[data-theme="dark"] .table-wrap th{background:#263246;color:#f4f7fc}:root[data-theme="dark"] .table-wrap td{background:#1b2432;color:#e8eef8;border-color:#3a465a}
+:root[data-theme="dark"] .button.secondary,:root[data-theme="dark"] .theme-toggle,:root[data-theme="dark"] .menu-toggle{background:#263246;color:#f4f7fc;border-color:#4a5870}
+:root[data-theme="dark"] .owner-radar-tools{color:#edf2fa}
+.owner-radar-tools{display:grid;gap:.45rem;padding:.7rem;margin:.6rem 0;border:1px solid var(--line,#dce4ef);border-radius:12px;background:var(--white,#fff);font-size:.78rem}
+.owner-radar-tools input{width:100%;min-width:0;padding:.55rem .65rem;border:1px solid var(--line);border-radius:8px;background:var(--paper);color:var(--ink)}
+.owner-radar-tool-actions{display:flex;gap:.45rem;flex-wrap:wrap}.owner-radar-tool-actions button{border:1px solid var(--line);border-radius:8px;padding:.45rem .6rem;background:var(--white);color:var(--ink);font-weight:700;cursor:pointer}.owner-radar-tool-actions button:hover{border-color:var(--blue)}#owner-radar-updated{color:var(--muted);font-size:.7rem}
+@media(prefers-reduced-motion:no-preference){body,.panel,.stat-card,.course-card,.lesson-page,.topbar,.theme-toggle{transition:background-color .16s ease,color .16s ease,border-color .16s ease}}
+@media(prefers-reduced-motion:reduce){body,.panel,.stat-card,.course-card,.lesson-page,.topbar,.theme-toggle{transition:none!important}}
