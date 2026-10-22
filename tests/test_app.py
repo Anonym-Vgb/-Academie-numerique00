@@ -893,5 +893,36 @@ class CampusSmokeTests(unittest.TestCase):
             chat_path.unlink(missing_ok=True)
             course_path.unlink(missing_ok=True)
 
+    def test_unread_counts_returns_all_new_notifications_after_cursor(self):
+        self.register('owner_test','Propriétaire Test',owner=True)
+        with campus.app.app_context():
+            c=campus.get_db()
+            owner=c.execute("SELECT id FROM users WHERE username='owner_test'").fetchone()
+            first_id=campus.create_notification(c,owner['id'],'user_event','Première notification','Message 1','/','test-ui:first')
+            second_id=campus.create_notification(c,owner['id'],'approval_required','Bot Campus : action requise','Message 2','/admin','test-ui:second')
+            third_id=campus.create_notification(c,owner['id'],'announcement','Annonce officielle','Message 3','/announcements','test-ui:third')
+            c.commit()
+        response=self.client.get(f'/api/unread-counts?after_id={first_id}',headers={'Accept':'application/json'})
+        self.assertEqual(response.status_code,200)
+        payload=response.get_json()
+        self.assertEqual([item['id'] for item in payload['events']],[second_id,third_id])
+        self.assertEqual([item['kind'] for item in payload['events']],['approval_required','announcement'])
+
+    def test_announcements_template_only_triggers_one_popup_outside_title(self):
+        template=(Path(__file__).resolve().parents[1]/'templates'/'announcements.html').read_text(encoding='utf-8')
+        title=re.search(r"\{% block title %\}(.*?)\{% endblock %\}",template,re.S)
+        self.assertIsNotNone(title)
+        self.assertNotIn('<script',title.group(1).lower())
+        self.assertEqual(template.count('window.vcAnnouncementModal('),1)
+
+    def test_source_specific_notification_styles_and_non_intrusive_live_refresh_exist(self):
+        base=(Path(__file__).resolve().parents[1]/'templates'/'base.html').read_text(encoding='utf-8')
+        css=(Path(__file__).resolve().parents[1]/'static'/'style.css').read_text(encoding='utf-8')
+        self.assertIn("function promptLiveRefresh()",base)
+        self.assertIn("promptLiveRefresh();",base)
+        self.assertNotIn("setTimeout(()=>window.location.reload(),220)",base, 'Live events should not auto-reload the page anymore')
+        self.assertIn('.toast-bot{background:',css)
+        self.assertIn('.notification-item.notification-source-owner',css)
+
 
 if __name__=='__main__': unittest.main()

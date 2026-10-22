@@ -1,3 +1,15 @@
+# 1.5.8 — Notifications cohérentes et navigation fluide (version de travail)
+
+- **Aucune navigation forcée sur les événements live** : les changements remontent un bandeau discret ; l’utilisateur conserve sa position et peut actualiser à sa convenance. En cas de formulaire modifié, une confirmation explicite prévient la perte des changements.
+- **Centre de notifications harmonisé** : catégories visuelles distinctes pour annonces officielles, Bot Campus, actions de gestion, suivi pédagogique et utilisateurs, avec contrastes adaptés au mode sombre.
+- **Annonces sans double déclenchement** : suppression du script présent à tort dans le bloc `<title>`, déduplication par identifiant/contenu et file d’affichage pour les annonces reçues en rafale.
+- **Historique incrémental des notifications** : l’API `/api/unread-counts` peut retourner les notifications postérieures à un curseur (20 éléments maximum par lot), et le client traite les événements dans l’ordre plutôt que d’ignorer toutes les notifications sauf la dernière.
+- **Notifications natives sans doublon** : les toasts sont gérés par la page et les alertes OS par le service worker uniquement. Le service worker supprime l’alerte système lorsqu’une fenêtre de Campus Numérique est déjà visible.
+- **Actualisation propriétaire toutes les 5 secondes** : la file de priorité du centre de gestion et la console de commandement se synchronisent périodiquement sans recharger toute la page ; les appels AJAX sont protégés contre les chevauchements.
+- **Vérifications** : compilation Python, analyse des gabarits Jinja (avec enregistrement du filtre applicatif personnalisé `fromjson`), et analyse syntaxique Node.js des scripts touchés. Les tests d’intégration ne peuvent pas être rejoués ici, Flask n’étant pas installé et le dépôt de dépendances inaccessible depuis l’environnement.
+
+---
+
 # 1.5.7 — Suivi pédagogique structuré et règlement partiel contrôlé (version de travail)
 
 - **Évaluations et devoirs structurés** : le parseur de préparation accepte les QCM/choix multiples, le glisser-déposer par réorganisation et les réponses courtes. Les anciens formats restent interprétables. Les évaluations sont interactives ; le dépôt d’un fichier est réservé aux devoirs.

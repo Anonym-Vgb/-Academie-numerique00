@@ -1,4 +1,4 @@
-/* Campus Numérique 1.5.7 — professional high-tech owner command centre */
+/* Campus Numérique 1.5.8 — professional high-tech owner command centre */
 body.owner-hacker-theme{
   --ink:#d8f7ee;--muted:#8caeb6;--line:#1d4b56;--paper:#06121a;--white:#0b202b;--navy:#061a23;--blue:#24d3c4;--blue-dark:#12a89e;--teal:#21e6b7;--gold:#f3c86b;--red:#ff6b81;--shadow:0 12px 36px rgba(0,0,0,.28);
   background:radial-gradient(ellipse at 10% -8%,rgba(12,119,120,.22),transparent 42%),radial-gradient(ellipse at 100% 10%,rgba(36,211,196,.1),transparent 35%),#06121a;color:var(--ink);font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;

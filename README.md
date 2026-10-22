@@ -1,4 +1,13 @@
-# Campus Numérique — version 1.5.7 (version de travail)
+# Campus Numérique — version 1.5.8 (version de travail)
+
+
+## Correctifs d’interface 1.5.8
+- Les changements en direct n’imposent plus de rechargement complet de la page : un bandeau discret permet d’actualiser à la demande et avertit avant de perdre un formulaire modifié.
+- Le défilement est conservé lors d’une actualisation volontaire.
+- Le déclencheur de fenêtre d’annonce en double a été supprimé ; les annonces en attente sont affichées dans une file unique avec déduplication.
+- Le centre de notifications distingue annonces, alertes Bot Campus, actions de gestion, suivi pédagogique et notifications utilisateur, y compris en mode sombre.
+- L’API de compteurs fournit les notifications arrivées depuis le dernier identifiant vu afin de ne pas ignorer plusieurs événements entre deux rafraîchissements. Les notifications natives du navigateur ne se superposent pas aux toasts lorsque l’onglet est au premier plan.
+
 
 Campus Numérique est une plateforme académique Flask destinée aux élèves, aux tuteurs et au propriétaire du campus. Cette livraison prépare les fonctionnalités commerciales tout en laissant le **mode commercial désactivé par défaut**.
 

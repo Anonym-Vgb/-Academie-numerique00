@@ -20,9 +20,9 @@
     @media(max-width:700px){.campus-live-indicator{padding:.35rem}.campus-live-indicator .live-label{display:none}}
   </style>
   <title>{% block title %}Campus Numérique — Apprendre, pratiquer, progresser{% endblock %}</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=1.5.7">
-  {% if current_user and current_user.status=='approved' %}<link rel="stylesheet" href="{{ url_for('static', filename='governance.css') }}?v=1.5.7">{% endif %}
-  {% if current_user and current_user.role=='owner' and request.endpoint in ['owner_commerce','owner_commerce_tracking'] %}<link rel="stylesheet" href="{{ url_for('static', filename='owner_hacker.css') }}?v=1.5.7">{% endif %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=1.5.8">
+  {% if current_user and current_user.status=='approved' %}<link rel="stylesheet" href="{{ url_for('static', filename='governance.css') }}?v=1.5.8">{% endif %}
+  {% if current_user and current_user.role=='owner' and request.endpoint in ['owner_commerce','owner_commerce_tracking'] %}<link rel="stylesheet" href="{{ url_for('static', filename='owner_hacker.css') }}?v=1.5.8">{% endif %}
   <style>
     .session-checklist-form,.checklist-question,.interactive-question{border:1px solid var(--line,#dce4ef);border-radius:13px;padding:.9rem;margin:.7rem 0;min-width:0}
     .checklist-question legend,.interactive-question legend{padding:0 .35rem;font-weight:700}
@@ -355,8 +355,9 @@
    subscribe(topics,callback){const item={topics:topics==='*'?'*':(Array.isArray(topics)?topics:[topics]),callback};liveListeners.add(item);return()=>liveListeners.delete(item);},
    close(){liveSource?.close();liveSource=null;updateLiveStatus('reconnecting','Hors ligne');}
  };
- // Server-rendered operational pages auto-refresh on committed changes, unless a form
- // is being edited; in that case a clear refresh prompt prevents losing unsaved work.
+ // Live updates must not yank the user to the top or discard an in-progress form.
+ // Page-specific widgets refresh their own data over CampusLive; server-rendered sections
+ // display a non-blocking refresh banner instead of forcing a full navigation.
  document.addEventListener('input',event=>{if(event.target?.form)event.target.form.dataset.campusDirty='1';},true);
  document.addEventListener('change',event=>{if(event.target?.form)event.target.form.dataset.campusDirty='1';},true);
  const livePagePath=window.location.pathname;
@@ -379,23 +380,33 @@
    ['/owner/advanced',['accounts','learning','moderation','site']]
  ];
  const pageRule=livePageRules.find(rule=>livePagePath===rule[0]||(rule[0]!='/messages'&&!livePagePath.startsWith('/messages/')&&livePagePath.startsWith(rule[0]+'/')));
+ function hasUnsavedCampusForm(){return Array.from(document.forms).some(form=>form.dataset.campusDirty==='1');}
+ function saveCampusScrollPosition(){try{sessionStorage.setItem('vc-preserve-scroll',JSON.stringify({path:location.pathname,y:window.scrollY,at:Date.now()}));}catch(_){}}
  function promptLiveRefresh(){
-   let banner=document.getElementById('campus-live-refresh-banner');if(banner)return;
-   banner=document.createElement('div');banner.id='campus-live-refresh-banner';banner.className='campus-live-refresh-banner';
-   const copy=document.createElement('span');copy.textContent='De nouvelles données sont disponibles. Actualise pour afficher la dernière version.';
-   const button=document.createElement('button');button.type='button';button.textContent='Actualiser maintenant';button.addEventListener('click',()=>window.location.reload());
-   banner.append(copy,button);document.body.prepend(banner);
+   let banner=document.getElementById('campus-live-refresh-banner');
+   if(!banner){
+     banner=document.createElement('div');banner.id='campus-live-refresh-banner';banner.className='campus-live-refresh-banner';
+     const copy=document.createElement('span');copy.dataset.liveRefreshCopy='1';
+     const actions=document.createElement('div');actions.className='campus-live-refresh-actions';
+     const later=document.createElement('button');later.type='button';later.className='campus-live-refresh-later';later.textContent='Plus tard';later.addEventListener('click',()=>banner.remove());
+     const button=document.createElement('button');button.type='button';button.textContent='Actualiser';button.addEventListener('click',()=>{
+       if(hasUnsavedCampusForm()&&!window.confirm('Des modifications semblent ne pas avoir été enregistrées. Actualiser peut les perdre. Continuer ?'))return;
+       saveCampusScrollPosition();window.location.reload();
+     });
+     actions.append(later,button);banner.append(copy,actions);document.body.prepend(banner);
+   }
+   const copy=banner.querySelector('[data-live-refresh-copy]');
+   if(copy)copy.textContent=hasUnsavedCampusForm()?'De nouvelles données sont disponibles. Tes modifications ne sont pas envoyées : actualise seulement quand tu es prêt.':'De nouvelles données sont disponibles. Tu peux continuer sans interruption puis actualiser à ton rythme.';
  }
  if(pageRule){window.CampusLive.subscribe(pageRule[1],()=>{
    if(document.hidden||window.__campusMutationPendingCount>0||Date.now()-Number(window.__campusLastMutationAt||0)<1800)return;
-   const dirty=Array.from(document.forms).some(form=>form.dataset.campusDirty==='1');
-   if(dirty){promptLiveRefresh();return;}
-   if(window.__campusLiveReloadTimer)clearTimeout(window.__campusLiveReloadTimer);
-   window.__campusLiveReloadTimer=setTimeout(()=>window.location.reload(),220);
+   promptLiveRefresh();
  });}
  {% endif %}
- window.vcAnnouncementModal=function(data){
-   if(!data||!data.title||document.querySelector('.announcement-popup-overlay'))return;
+ const shownAnnouncementKeys=new Set();const pendingAnnouncements=[];let announcementVisible=false;
+ function showNextAnnouncement(){
+   if(announcementVisible||!pendingAnnouncements.length)return;
+   const data=pendingAnnouncements.shift();announcementVisible=true;
    const overlay=document.createElement('div');overlay.className='announcement-popup-overlay';overlay.setAttribute('role','presentation');
    const dialog=document.createElement('section');dialog.className='announcement-popup';dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');dialog.setAttribute('aria-labelledby','announcement-popup-title');
    const badge=document.createElement('p');badge.className='eyebrow';badge.textContent='ANNONCE OFFICIELLE DU CAMPUS';
@@ -403,20 +414,38 @@
    const body=document.createElement('div');body.className='announcement-popup-body';body.textContent=String(data.body||'');
    const actions=document.createElement('div');actions.className='announcement-popup-actions';
    const close=document.createElement('button');close.type='button';close.className='button secondary';close.textContent='Fermer';
-   const dismiss=()=>{overlay.remove();document.removeEventListener('keydown',onKey);};
+   let dismissed=false;
+   const dismiss=()=>{if(dismissed)return;dismissed=true;overlay.remove();document.removeEventListener('keydown',onKey);announcementVisible=false;setTimeout(showNextAnnouncement,0);};
    const onKey=e=>{if(e.key==='Escape')dismiss();};close.addEventListener('click',dismiss);overlay.addEventListener('click',e=>{if(e.target===overlay)dismiss();});document.addEventListener('keydown',onKey);
    actions.append(close);
    const href=String(data.url||'');if(href.startsWith('/')&&!href.startsWith('//')){const link=document.createElement('a');link.className='button primary';link.href=href;link.textContent='Voir l’annonce';actions.append(link);}
    dialog.append(badge,title,body,actions);overlay.append(dialog);document.body.append(overlay);close.focus();
+ }
+ window.vcAnnouncementModal=function(data){
+   if(!data||!String(data.title||'').trim())return;
+   const title=String(data.title).trim(),body=String(data.body||'');
+   // Server-created announcement notifications carry the announcement ID in event_key,
+   // which lets the route popup and live event deduplicate reliably even when the feed body
+   // is shortened. Fall back to content identity only for legacy notices without an ID.
+   const key=data.id!==undefined&&data.id!==null&&String(data.id)!==''?'id:'+String(data.id):'content:'+title+'\u0000'+body;
+   if(shownAnnouncementKeys.has(key))return;
+   shownAnnouncementKeys.add(key);
+   pendingAnnouncements.push({title,body,url:String(data.url||'')});showNextAnnouncement();
  };
  window.vcToast=function(message,type='info',href=''){
    const region=document.getElementById('toast-region');if(!region)return;
-   const item=document.createElement(href&&href.startsWith('/')&&!href.startsWith('//')?'a':'div');
-   item.className='toast-item toast-'+(type||'info');item.setAttribute('role','status');item.textContent=String(message||'');
-   if(item.tagName==='A')item.href=href;
-   const close=document.createElement('button');close.type='button';close.className='toast-close';close.setAttribute('aria-label','Fermer la notification');close.textContent='×';close.addEventListener('click',e=>{e.preventDefault();e.stopPropagation();item.classList.add('toast-leaving');setTimeout(()=>item.remove(),220)});item.append(close);region.append(item);
+   const allowedTypes=new Set(['announcement','bot','owner','user','session','success','error','info','warning']);
+   const safeType=allowedTypes.has(String(type||'').toLowerCase())?String(type).toLowerCase():'info';
+   const item=document.createElement('div');item.className='toast-item toast-'+safeType;item.setAttribute('role','status');item.setAttribute('aria-live','polite');
+   const text=String(message||'');const safeHref=typeof href==='string'&&href.startsWith('/')&&!href.startsWith('//')?href:'';
+   if(safeHref){const link=document.createElement('a');link.className='toast-message-link';link.href=safeHref;link.textContent=text;item.append(link);}
+   else{const copy=document.createElement('span');copy.className='toast-message';copy.textContent=text;item.append(copy);}
+   const close=document.createElement('button');close.type='button';close.className='toast-close';close.setAttribute('aria-label','Fermer la notification');close.textContent='×';
+   let timer=0;const remove=()=>{if(!item.isConnected)return;item.classList.add('toast-leaving');setTimeout(()=>item.remove(),220);};
+   close.addEventListener('click',()=>{clearTimeout(timer);remove();});item.append(close);region.append(item);
    while(region.children.length>5)region.firstElementChild.remove();
-   let timer;const dismiss=()=>{item.classList.add('toast-leaving');setTimeout(()=>item.remove(),240)};const scheduleDismiss=()=>{clearTimeout(timer);timer=setTimeout(dismiss,6200)};item.addEventListener('mouseenter',()=>clearTimeout(timer));item.addEventListener('mouseleave',scheduleDismiss);scheduleDismiss();
+   const scheduleDismiss=()=>{clearTimeout(timer);timer=setTimeout(remove,6200);};
+   item.addEventListener('mouseenter',()=>clearTimeout(timer));item.addEventListener('mouseleave',scheduleDismiss);scheduleDismiss();
  };
  let saved='light';try{saved=localStorage.getItem('vc-theme')||'light'}catch(e){}if(saved==='dark')root.dataset.theme='dark';
  function label(){if(btn)btn.innerHTML=(root.dataset.theme==='dark'?'☀ <span>Mode jour</span>':'☾ <span>Mode nuit</span>')}label();
@@ -430,12 +459,50 @@
  document.querySelectorAll('.flash-stack .flash').forEach((flash,index)=>{setTimeout(()=>{flash.classList.add('flash-fading');setTimeout(()=>flash.remove(),350)},5500+index*250)});
  document.addEventListener('click',e=>{if(!e.target.closest('.nav-group'))document.querySelectorAll('.nav-group[open]').forEach(d=>d.removeAttribute('open'))});
  {% if current_user and current_user.status=='approved' %}
- let lastNotice=null;async function refreshUnread(){try{const r=await fetch("{{ url_for('unread_counts') }}",{headers:{'Accept':'application/json'},cache:'no-store'});if(!r.ok)return;const d=await r.json();if(d.latest){if(lastNotice===null)lastNotice=Number(d.latest.id);else if(Number(d.latest.id)>lastNotice){const msg=[d.latest.title,d.latest.body].filter(Boolean).join(' — ');const kind=String(d.latest.kind||'').toLowerCase(),title=String(d.latest.title||'');let tint='user';if(kind==='announcement')tint='announcement';else if(title.toLowerCase().startsWith('bot campus'))tint='bot';else if(kind==='approval_required'||kind.includes('owner'))tint='owner';else if(kind.startsWith('tutor_session')||kind.startsWith('session_'))tint='session';window.vcToast(msg||'Nouvelle activité sur Campus Numérique',tint,d.latest.target_url||'');if(kind==='announcement')window.vcAnnouncementModal({title:d.latest.title,body:d.latest.body,url:d.latest.target_url});if(d.browser_enabled&&'Notification'in window&&Notification.permission==='granted'){try{const n=new Notification(d.latest.title,{body:d.latest.body||'Nouveau message sur Campus Numérique'});n.onclick=()=>{if(d.latest.target_url&&d.latest.target_url.startsWith('/')&&!d.latest.target_url.startsWith('//')){try{const u=new URL(d.latest.target_url,window.location.origin);if(u.origin!==window.location.origin)return;if(typeof activeTabToken==='string'&&activeTabToken)u.searchParams.set('tab_session',activeTabToken);window.location.href=u.pathname+u.search+u.hash}catch(_){}}}}catch(_){}}lastNotice=Number(d.latest.id)}}for(const [ids,value] of [[['message-count','sidebar-chat-count'],d.messages],[['notification-count','header-notification-count','sidebar-notification-count'],d.notifications]]){ids.forEach(id=>document.querySelectorAll('#'+id).forEach(el=>{el.textContent=value>99?'99+':String(value);el.hidden=!value}))}}catch(e){}}
+ const unreadEndpoint={{ url_for('unread_counts')|tojson }};
+ let lastNotice=null,refreshingUnread=false;
+ function notificationTint(notice){
+   const kind=String(notice.kind||'').toLowerCase(),title=String(notice.title||'').trim().toLowerCase();
+   if(kind==='announcement')return 'announcement';
+   if(title.startsWith('bot campus')||kind.startsWith('bot_')||kind.includes('_bot'))return 'bot';
+   if(kind==='approval_required'||kind.includes('owner'))return 'owner';
+   if(kind.startsWith('tutor_session')||kind.startsWith('session_')||kind.includes('homework')||kind.includes('evaluation'))return 'session';
+   return 'user';
+ }
+ function showCampusNotice(notice){
+   const title=String(notice.title||'Nouvelle notification'),body=String(notice.body||''),kind=String(notice.kind||'').toLowerCase();
+   const message=[title,body].filter(Boolean).join(' — ');const target=String(notice.target_url||'');
+   window.vcToast?.(message||'Nouvelle activité sur Campus Numérique',notificationTint(notice),target);
+   if(kind==='announcement'){
+     const parts=String(notice.event_key||'').split(':');const announcementId=parts.length>=2&&parts[0]==='announcement'?parts[1]:'';
+     const announcementUrl=announcementId&&target.startsWith('/announcements')&&!target.includes('#')?target+'#announcement-'+announcementId:target;
+     window.vcAnnouncementModal?.({id:announcementId||undefined,title,body,url:announcementUrl});
+   }
+   // Native alerts are exclusively owned by the service worker. This page only renders
+   // in-app toasts, preventing a second Notification() for the same Web Push event.
+ }
+ async function refreshUnread(){
+   if(refreshingUnread)return;refreshingUnread=true;
+   try{
+     let endpoint=unreadEndpoint;
+     if(lastNotice!==null){const u=new URL(unreadEndpoint,window.location.origin);u.searchParams.set('after_id',String(lastNotice));endpoint=u.pathname+u.search;}
+     const r=await fetch(endpoint,{headers:{'Accept':'application/json'},cache:'no-store'});if(!r.ok)return;
+     const d=await r.json();
+     if(lastNotice===null){lastNotice=d.latest?Number(d.latest.id)||0:0;}
+     else{
+       const events=Array.isArray(d.events)?d.events.slice().sort((a,b)=>Number(a.id)-Number(b.id)):[];
+       for(const notice of events){const id=Number(notice.id)||0;if(id<=lastNotice)continue;showCampusNotice(notice);lastNotice=id;}
+     }
+     for(const [ids,value] of [[['message-count','sidebar-chat-count'],d.messages],[['notification-count','header-notification-count','sidebar-notification-count'],d.notifications]]){
+       ids.forEach(id=>document.querySelectorAll('#'+id).forEach(el=>{el.textContent=value>99?'99+':String(value);el.hidden=!value;}));
+     }
+   }catch(_){}finally{refreshingUnread=false;}
+ }
  const presenceToken={{ csrf_token()|tojson }};
  document.querySelectorAll('[data-complete-onboarding]').forEach(link=>link.addEventListener('click',async event=>{event.preventDefault();try{await fetch("{{ url_for('onboarding_complete') }}",{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json','X-CSRFToken':presenceToken},body:JSON.stringify({_csrf:presenceToken}),keepalive:true});}catch(_){}window.location.href=link.href;}));
- async function sendPresence(){try{const body=new URLSearchParams({_csrf:presenceToken,current_path:window.location.pathname});await fetch("{{ url_for('presence_heartbeat') }}",{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8','Accept':'application/json','X-CSRFToken':presenceToken},body:body.toString(),cache:'no-store',keepalive:true})}catch(e){}}
+ async function sendPresence(){try{const body=new URLSearchParams({_csrf:presenceToken,current_path:window.location.pathname});await fetch("{{ url_for('presence_heartbeat') }}",{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8','Accept':'application/json','X-CSRFToken':presenceToken},body:body.toString(),cache:'no-store',keepalive:true});}catch(_){} }
  window.CampusLive?.subscribe(['chat','notifications','accounts'],()=>{refreshUnread();});
- setInterval(refreshUnread,30000);refreshUnread();sendPresence();setInterval(sendPresence,20000);
+ setInterval(refreshUnread,15000);refreshUnread();sendPresence();setInterval(sendPresence,20000);
  {% endif %}
  // News carousel: safe DOM rendering; source titles/images are data, never injected as HTML.
  const newsRoot=document.querySelector('.news-carousel');

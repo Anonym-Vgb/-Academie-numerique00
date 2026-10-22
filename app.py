@@ -4233,9 +4233,21 @@ def unread_counts():
     direct_unread=c.execute('SELECT COUNT(*) FROM direct_messages WHERE recipient_id=? AND read_at IS NULL',(uid,)).fetchone()[0]
     community_unread=c.execute("SELECT COUNT(*) FROM notifications WHERE user_id=? AND kind='community_message' AND read_at IS NULL",(uid,)).fetchone()[0]
     messages=direct_unread+community_unread
-    latest=c.execute('SELECT id,kind,title,body,target_url FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 1',(uid,)).fetchone()
+    latest=c.execute('SELECT id,kind,title,body,target_url,event_key FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 1',(uid,)).fetchone()
+    events=[]
+    # The client establishes a baseline on first load, then asks for every new event.
+    # A bounded ascending batch prevents missed notifications while limiting response size.
+    if 'after_id' in request.args:
+        try:
+            after_id=max(0,int(request.args.get('after_id','0')))
+        except (TypeError,ValueError):
+            after_id=0
+        events=[dict(row) for row in c.execute(
+            'SELECT id,kind,title,body,target_url,event_key,created_at FROM notifications WHERE user_id=? AND id>? ORDER BY id ASC LIMIT 20',
+            (uid,after_id)).fetchall()]
     pref=c.execute('SELECT browser_enabled FROM notification_preferences WHERE user_id=?',(uid,)).fetchone()
-    return {'notifications':notifications,'messages':messages,'latest':dict(latest) if latest else None,'browser_enabled':bool(pref['browser_enabled']) if pref else True}
+    return {'notifications':notifications,'messages':messages,'latest':dict(latest) if latest else None,
+            'events':events,'browser_enabled':bool(pref['browser_enabled']) if pref else True}
 
 @app.route('/sw.js')
 def service_worker():
