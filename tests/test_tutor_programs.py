@@ -147,7 +147,7 @@ class TutorProgramTests(unittest.TestCase):
         self.assertIn("awaiting_owner_release", action)
         self.assertIn("Aucun paiement n’est débloqué automatiquement", action)
         self.assertNotIn("token_balance=token_balance+", action)
-        self.assertIn("preliminary_report=generate_tutor_session_report(c,session_id)", action)
+        self.assertIn("preliminary=generate_tutor_session_report(c,session_id)", SOURCE[SOURCE.index("def refresh_session_lifecycle(c, session_id):"):SOURCE.index("def parse_assessment_questions", SOURCE.index("def refresh_session_lifecycle(c, session_id):"))])
         owner_template = (ROOT / "templates/owner_commerce.html").read_text(encoding="utf-8")
         self.assertIn("Rapport Bot Campus · confirmations en attente", owner_template)
 

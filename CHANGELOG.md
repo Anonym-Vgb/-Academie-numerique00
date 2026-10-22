@@ -1,3 +1,14 @@
+# 1.5.9 — Fin automatique, annulation et décisions immédiates du propriétaire
+
+- Annulation à tous les stades ouverts : restitution intégrale de la caisse non réglée (portefeuille ou caisse du programme actif), clôture du salon/appels, réouverture éventuelle de la demande au marché, notifications aux deux participants et audit.
+- Les quatre décisions propriétaire (paiement partiel, paiement complet, remboursement, annulation intégrale) sont disponibles dès qu’une séance est ouverte. Les paiements anticipés ou sans questionnaires complets sont encadrés par une dérogation explicite ; les exceptions restent journalisées.
+- Fin automatique de la séance à l’expiration du créneau : changement d’état vers les questionnaires, fermeture des appels, génération du rapport préliminaire, notifications et libération des ressources pédagogiques.
+- Worker local au processus web + vérification déclenchée par les requêtes. Les modifications sont idempotentes ; le dossier est verrouillé pendant le règlement afin d’éviter une double distribution de jetons en cas de requêtes concurrentes.
+- Retrait du bouton « Je termine » élève/tuteur et correction de la boucle de rechargement après l’heure de fin.
+- **Vérifications réalisées dans l’environnement de préparation :** compilation Python et tests unitaires hors intégration réussis. Les tests Flask ne peuvent pas être importés dans cet environnement car le paquet Flask n’y est pas installé. L’application n’a pas été déployée sur Render.
+
+---
+
 # 1.5.8 — Notifications cohérentes et navigation fluide (version de travail)
 
 - **Aucune navigation forcée sur les événements live** : les changements remontent un bandeau discret ; l’utilisateur conserve sa position et peut actualiser à sa convenance. En cas de formulaire modifié, une confirmation explicite prévient la perte des changements.
@@ -383,3 +394,10 @@
 - Ajout d'un seuil de présence technique du tuteur configurable depuis Bot Campus → Paramètres (30 % par défaut, 0 pour désactiver ce seuil). Le seuil contribue à la conformité pédagogique et au rapport, mais ne prétend pas prouver l'attention réelle.
 - Conservation du paiement en caisse jusqu'à une décision explicite du propriétaire ; les confirmations positives seules ne déclenchent jamais un versement automatique.
 - Renforcement des tests hors ligne du programme mensuel négocié, des deux évaluations, du devoir, des confirmations, des décisions propriétaire et de la fermeture d'accès après la fin de séance.
+
+## Version 1.5.9 — cycle de séance et règlements anticipés
+- Le propriétaire peut annuler toute séance non réglée/en cours et restituer intégralement la caisse à l’élève, avec notification aux deux parties et audit.
+- Les boutons annuler, rembourser, payer intégralement et payer partiellement sont visibles pour toute séance ouverte, dès la demande.
+- Un règlement anticipé ou basé sur des questionnaires incomplets requiert une dérogation explicite et un motif journalisé.
+- Fin du créneau entièrement automatique : fermeture du salon et des appels, libération des ressources, génération d’un rapport préliminaire et ouverture des questionnaires privés Oui/Non.
+- Retrait de l’action « Je termine » pour élève et tuteur ; correction d’une boucle potentielle de rechargement à échéance.

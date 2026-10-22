@@ -1,5 +1,11 @@
-# Campus Numérique — version 1.5.8 (version de travail)
+# Campus Numérique — version 1.5.9 (version de travail)
 
+## Cycle de séance et règlement propriétaire 1.5.9
+- Le propriétaire peut annuler une séance non clôturée à n’importe quel stade ouvert (demande en attente, séance en cours, questionnaire ou litige). Toute la caisse non réglée est rendue à l’élève, vers le portefeuille ou la caisse de son programme mensuel actif ; l’élève et le tuteur sont notifiés et l’opération est auditée.
+- Les boutons « Payer partiellement (Bot Campus) », « Payer le tuteur en totalité », « Rembourser l’élève » et « Annuler la séance + remboursement intégral » sont présents dès qu’une séance est ouverte. Un paiement anticipé ou sans questionnaires complets nécessite une dérogation cochée et un motif renforcé ; une recommandation partielle n’est jamais exécutée par le bot seul.
+- À l’échéance, la fin du créneau devient automatique : salon et appels fermés, ressources d’évaluation rendues disponibles, rapport préliminaire généré et questionnaires Oui/Non proposés aux deux participants. Aucun bouton « Terminer » n’est demandé.
+- Une tâche périodique de fin de séance fonctionne lorsque le processus web est actif ; un contrôle déclenché par les requêtes rattrape les échéances après le réveil d’une instance Render qui aurait dormi. La transition est idempotente et le règlement verrouille l’état pour éviter les doublons de transfert.
+- Le compte à rebours ne provoque plus de boucle de rechargement après l’échéance ; il ne demande qu’un rechargement de transition quand la page indique encore l’étape « live ».
 
 ## Correctifs d’interface 1.5.8
 - Les changements en direct n’imposent plus de rechargement complet de la page : un bandeau discret permet d’actualiser à la demande et avertit avant de perdre un formulaire modifié.

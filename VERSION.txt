@@ -1,1 +1,3 @@
-Campus Numérique 1.5.8 — Notifications unifiées, rafraîchissement non intrusif et navigation plus fluide
+Campus Numérique
+Version 1.5.9
+Fonctionnalités : fin automatique des séances, annulation propriétaire avec remboursement, décisions de règlement accessibles dès l’ouverture.

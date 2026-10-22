@@ -1436,6 +1436,36 @@ def scheduled_chat_retention_cleanup():
     return None
 
 
+_SESSION_LIFECYCLE_LAST_CHECK = 0.0
+_SESSION_LIFECYCLE_CHECK_LOCK = threading.Lock()
+
+@app.before_request
+def scheduled_tutor_session_lifecycle():
+    """Request-triggered fallback: automatically close due live sessions every few seconds."""
+    global _SESSION_LIFECYCLE_LAST_CHECK
+    if request.endpoint in {'static','service_worker','health'} or request.path.startswith('/static/'):
+        return None
+    current=time.monotonic()
+    with _SESSION_LIFECYCLE_CHECK_LOCK:
+        if current-_SESSION_LIFECYCLE_LAST_CHECK < 5:
+            return None
+        _SESSION_LIFECYCLE_LAST_CHECK=current
+    c=None
+    try:
+        c=get_db()
+        due=c.execute("SELECT id FROM tutor_sessions WHERE status='in_progress' AND pedagogical_stage='live' AND COALESCE(lesson_ends_at,'')<>'' ORDER BY lesson_ends_at LIMIT 100").fetchall()
+        for item in due:
+            refresh_session_lifecycle(c,int(item['id']))
+        if due:
+            c.commit()
+    except Exception as exc:
+        if c is not None:
+            try: c.rollback()
+            except Exception: pass
+        app.logger.warning('Vérification automatique des échéances de séances impossible (%s)',type(exc).__name__)
+    return None
+
+
 @app.before_request
 def load_user_and_check_csrf():
     g.user = None
@@ -2283,7 +2313,7 @@ def generate_tutor_session_report(c, session_id):
 
 
 def refresh_session_lifecycle(c, session_id):
-    """Enforce time gates server-side; no scheduler is required on the free host."""
+    """Enforce session deadlines and release private end-of-session questions automatically."""
     row=c.execute('SELECT * FROM tutor_sessions WHERE id=?',(session_id,)).fetchone()
     if not row:
         return None
@@ -2293,19 +2323,28 @@ def refresh_session_lifecycle(c, session_id):
         stamp=now()
         retention_hours=max(1,min(168,setting_int('tutor_session_room_retention_hours',72)))
         expires=(ends+timedelta(hours=retention_hours)).isoformat(timespec='seconds')
-        c.execute("UPDATE tutor_sessions SET pedagogical_stage='assessment',tutor_room_ended_at=?,assessment_released_at=?,student_room_expires_at=CASE WHEN student_room_expires_at='' THEN ? ELSE student_room_expires_at END WHERE id=?",(stamp,stamp,expires,session_id))
-        c.execute('DELETE FROM tutor_session_voice_signals WHERE session_id=?',(session_id,))
-        append_session_journal(c,session_id,None,'system','Fin du créneau en direct',f"Le créneau de {row['duration_hours']} h est arrivé à son terme. Le tuteur perd l’accès au salon en direct ; les devoirs et évaluations préparés sont rendus visibles à l’élève. L’accès aux ressources reste disponible jusqu’au {expires}.")
-        requirements=session_pedagogy_check(c,session_id)
-        if requirements:
-            notify_owner_action(c,f'session-pedagogy-incomplete:{session_id}','Séance incomplète — contrôle pédagogique requis',f"La séance #{session_id} a atteint son terme sans satisfaire toutes les conditions de paiement : "+'; '.join(requirements),url_for('owner_commerce')+'#sessions')
-        for uid in (row['student_id'],row['tutor_id']):
-            create_notification(c,uid,'session_live_period_ended','Fin du créneau en direct',('Le salon en direct est terminé. Tes ressources restent disponibles pendant la période de 72 h.' if uid==row['student_id'] else 'Le créneau en direct est terminé. Ton accès au salon a été fermé et les ressources préparées ont été transmises à l’élève.'),url_for('tutor_sessions')+f'#session-{session_id}',f'session-live-ended:{session_id}:{uid}')
-        log_action('tutor_session_live_period_ended','tutor_session',session_id,'Fin du créneau : accès du tuteur fermé, ressources de l’élève libérées.')
+        # The WHERE clause is intentional: concurrent Gunicorn workers must not send duplicate notices.
+        changed=c.execute("UPDATE tutor_sessions SET status='awaiting_confirmation',pedagogical_stage='assessment',tutor_room_ended_at=?,assessment_released_at=?,student_room_expires_at=CASE WHEN student_room_expires_at='' OR student_room_expires_at IS NULL THEN ? ELSE student_room_expires_at END,confirmation_requested_at=CASE WHEN confirmation_requested_at='' OR confirmation_requested_at IS NULL THEN ? ELSE confirmation_requested_at END WHERE id=? AND status='in_progress' AND pedagogical_stage='live'",
+            (stamp,stamp,expires,stamp,session_id))
+        if changed.rowcount == 1:
+            c.execute('DELETE FROM tutor_session_voice_signals WHERE session_id=?',(session_id,))
+            for live_call in c.execute("SELECT id FROM live_calls WHERE context_type='tutor_session' AND context_id=? AND status IN ('ringing','active')",(session_id,)).fetchall():
+                _live_call_end(c,live_call['id'],reason='Le temps imparti à la séance de tutorat est écoulé.')
+            append_session_journal(c,session_id,None,'system','Fin automatique du créneau',f"Le créneau de {row['duration_hours']} h est arrivé à son terme à {row['lesson_ends_at']}. Le salon en direct est fermé automatiquement, les ressources sont libérées et les questionnaires Oui/Non sont désormais disponibles. L’accès de l’élève aux ressources reste ouvert jusqu’au {expires}.")
+            # Build a preliminary report immediately. It is refreshed after both private checklists arrive.
+            preliminary=generate_tutor_session_report(c,session_id)
+            requirements=session_pedagogy_check(c,session_id)
+            if requirements:
+                notify_owner_action(c,f'session-pedagogy-incomplete:{session_id}','Séance terminée — contrôle pédagogique requis',f"La séance #{session_id} a atteint automatiquement la fin de son créneau. À vérifier : "+'; '.join(requirements),url_for('owner_commerce')+'#sessions')
+            else:
+                notify_owner_action(c,f'tutor-session-owner-review-prelim:{session_id}','Fin de séance — questionnaires à recevoir',f"La séance #{session_id} a atteint son terme automatiquement. Bot Campus a préparé un rapport préliminaire ; attends les questionnaires indépendants avant la décision finale. {(preliminary or {}).get('summary','')}",url_for('owner_commerce')+'#sessions')
+            for uid in (row['student_id'],row['tutor_id']):
+                create_notification(c,uid,'tutor_session_confirmation','Créneau terminé — questionnaire Oui/Non disponible','Le temps imparti est écoulé. La séance est maintenant terminée automatiquement : tu n’as pas à appuyer sur un bouton « Terminer ». Réponds aux questions Oui/Non dans ta page de séance ; tes réponses restent privées vis-à-vis de l’autre participant.',url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-auto-ended:{session_id}:{uid}')
+            log_action('tutor_session_auto_ended','tutor_session',session_id,'Fin du créneau automatisée ; salon fermé, rapport préliminaire généré et questionnaires libérés.')
         row=c.execute('SELECT * FROM tutor_sessions WHERE id=?',(session_id,)).fetchone()
     expires=_utc_dt(row['student_room_expires_at'])
     if row['pedagogical_stage'] in ('assessment','review') and expires and current>=expires:
-        c.execute("UPDATE tutor_sessions SET pedagogical_stage='expired' WHERE id=?",(session_id,))
+        c.execute("UPDATE tutor_sessions SET pedagogical_stage='expired' WHERE id=? AND pedagogical_stage IN ('assessment','review')",(session_id,))
         append_session_journal(c,session_id,None,'system','Fin de la période de ressources',f"La période d’accès de l’élève est terminée ({row['student_room_expires_at']}). Le salon et ses ressources sont désormais fermés aux participants.")
         log_action('tutor_session_resources_expired','tutor_session',session_id,'Fin de la rétention des ressources élève.')
         row=c.execute('SELECT * FROM tutor_sessions WHERE id=?',(session_id,)).fetchone()
@@ -6508,7 +6547,7 @@ def owner_commerce():
     c.commit()
     pending_sessions=c.execute("SELECT s.*,st.display_name AS student_name,tt.display_name AS tutor_name FROM tutor_sessions s JOIN users st ON st.id=s.student_id JOIN users tt ON tt.id=s.tutor_id WHERE s.status IN ('requested','in_progress','awaiting_confirmation','disputed') ORDER BY s.created_at").fetchall()
     session_quality={row['id']:session_pedagogy_check(c,row['id']) for row in pending_sessions}
-    session_settlement={row['id']:calculate_session_settlement_recommendation(c,row['id']) for row in pending_sessions if row['status'] in ('awaiting_confirmation','disputed')}
+    session_settlement={row['id']:calculate_session_settlement_recommendation(c,row['id']) for row in pending_sessions}
     session_checklist_status={}
     for pending in pending_sessions:
         answers=_session_checklist_answers(c,pending['id'])
@@ -8296,29 +8335,11 @@ def tutor_session_action(session_id):
                 c.execute("UPDATE tutor_request_applications SET status='pending',updated_at=? WHERE id=? AND status='selected'",(now(),row['application_id']))
                 c.execute("UPDATE student_tutor_requests SET status='open',selected_application_id=NULL,selected_session_id=NULL,updated_at=? WHERE id=? AND selected_session_id=?",(now(),row['student_request_id'],session_id))
                 create_notification(c,row['tutor_id'],'tutor_market_reopened','L’élève a annulé la réservation','La séance a été annulée et l’élève remboursé. La demande est rouverte dans le marché.',url_for('tutor_market_requests')+f'#request-{row["student_request_id"]}',f'tutor-market-cancelled:{session_id}')
-        elif action=='end' and row['status']=='in_progress':
-            col='student_end_at' if g.user['id']==row['student_id'] else 'tutor_end_at'
-            if row[col]:
-                c.rollback(); flash('Ta fin de séance est déjà enregistrée.','info'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
-            if row['pedagogical_stage'] not in ('live','assessment','review'):
-                c.rollback(); flash('Cette séance ne peut plus être terminée depuis ce statut.','warning'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
-            end_stamp=now()
-            append_session_journal(c,session_id,g.user['id'],'system','Fin déclarée par le participant',f"{g.user['display_name']} a déclaré la fin de sa séance à {end_stamp}.")
-            c.execute(f'UPDATE tutor_sessions SET {col}=? WHERE id=?',(end_stamp,session_id))
-            refreshed=c.execute('SELECT * FROM tutor_sessions WHERE id=?',(session_id,)).fetchone()
-            # Participant who ended must leave the live room immediately; the other may finish their own checklist.
-            if refreshed['student_end_at'] and refreshed['tutor_end_at']:
-                expiry=(datetime.now(timezone.utc)+timedelta(hours=max(1,min(168,setting_int('tutor_session_room_retention_hours',72))))).isoformat(timespec='seconds')
-                c.execute("UPDATE tutor_sessions SET status='awaiting_confirmation',pedagogical_stage='assessment',tutor_room_ended_at=?,assessment_released_at=?,student_room_expires_at=CASE WHEN student_room_expires_at='' OR student_room_expires_at IS NULL THEN ? ELSE ? END,confirmation_requested_at=? WHERE id=?",(end_stamp,end_stamp,expiry,expiry,end_stamp,session_id))
-                c.execute('DELETE FROM tutor_session_voice_signals WHERE session_id=?',(session_id,))
-                for live_call in c.execute("SELECT id FROM live_calls WHERE context_type='tutor_session' AND context_id=? AND status IN ('ringing','active')",(session_id,)).fetchall():
-                    _live_call_end(c,live_call['id'],reason='Les deux participants ont terminé la séance de tutorat.')
-                append_session_journal(c,session_id,g.user['id'],'system','Confirmation conjointe demandée',"Les deux participants ont indiqué la fin de la séance. Le salon en direct est fermé et chacun doit confirmer si la séance a bien eu lieu. Le paiement reste bloqué jusqu’à la décision du propriétaire.")
-                preliminary_report=generate_tutor_session_report(c,session_id)
-                notify_owner_action(c,f'tutor-session-owner-review-prelim:{session_id}','Séance terminée — rapport Bot Campus prêt',f"La séance #{session_id} est terminée. Le rapport préliminaire est prêt ; les deux participants doivent confirmer la réalisation avant toute décision de paiement ou de remboursement. {preliminary_report['summary']}",url_for('owner_commerce')+'#sessions')
-                for uid in (row['student_id'],row['tutor_id']): create_notification(c,uid,'tutor_session_confirmation','Confirmation de fin de séance requise','Le salon est fermé. Confirme si la séance a réellement eu lieu. Le paiement au tuteur ne sera débloqué qu’après le contrôle du propriétaire.',url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-confirm:{session_id}:{uid}')
-            else:
-                create_notification(c,other,'tutor_session_participant_finished','Un participant a terminé sa séance',f'{g.user["display_name"]} a terminé. Termine également la séance pour fermer le salon et ouvrir les confirmations.',url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-one-ended:{session_id}:{other}')
+        elif action=='end':
+            # Legacy/stale forms must not roll back an automatic deadline transition just performed above.
+            if row['status']=='awaiting_confirmation': c.commit()
+            else: c.rollback()
+            flash('La fin de séance est désormais automatique : le salon se ferme lorsque le temps imparti est écoulé. Aucun clic « Terminer » n’est nécessaire.','info'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
         elif action=='submit_checklist' and row['status']=='awaiting_confirmation' and row['checklist_flow']=='modern':
             # Independent yes/no questionnaire. Never include the other participant's answers in the response.
             existing=c.execute('SELECT COUNT(*) FROM tutor_session_checklist_answers WHERE session_id=? AND user_id=?',(session_id,g.user['id'])).fetchone()[0]
@@ -8404,28 +8425,61 @@ def owner_resolve_tutor_session(session_id):
     c=get_db(); decision=request.form.get('decision'); note=request.form.get('note','').strip()[:500]
     verify_custom=request.form.get('additional_criteria_verified')=='1'
     override_requested=request.form.get('override_conditions')=='1'
-    if decision not in ('pay_tutor','partial_payout','refund_student'): abort(400)
-    if len(note)<5 or (decision=='partial_payout' and len(note)<10):
-        flash('Ajoute un motif précis : 5 caractères minimum, et 10 pour confirmer le paiement partiel recommandé par Bot Campus.','danger')
-        return redirect(url_for('owner_commerce')+'#sessions')
+    open_statuses=('requested','in_progress','awaiting_confirmation','disputed')
+    if decision not in ('cancel_session','pay_tutor','partial_payout','refund_student'): abort(400)
     try:
         c.execute('BEGIN IMMEDIATE')
-        row=c.execute("SELECT * FROM tutor_sessions WHERE id=? AND status IN ('awaiting_confirmation','disputed')",(session_id,)).fetchone()
+        lock_suffix=' FOR UPDATE' if using_postgres() else ''
+        row=c.execute("SELECT * FROM tutor_sessions WHERE id=? AND status IN ('requested','in_progress','awaiting_confirmation','disputed')"+lock_suffix,(session_id,)).fetchone()
         if not row:
-            c.rollback(); flash('Cette séance n’est plus en attente de décision. Un règlement déjà effectué ne peut pas être répété.','warning')
+            c.rollback(); flash('Cette séance est déjà clôturée ou ne possède plus de fonds en attente. Aucun second règlement n’est possible.','warning')
             return redirect(url_for('owner_commerce')+'#sessions')
-        if transaction_is_held(c,'tutor_session',session_id):
-            c.rollback(); flash('Cette séance est bloquée dans Gouvernance & sécurité. Libère le blocage avant de décider.','warning')
+        # A request arriving at the deadline must enforce the time boundary before the owner decides.
+        row=refresh_session_lifecycle(c,session_id) or row
+        row=c.execute("SELECT * FROM tutor_sessions WHERE id=? AND status IN ('requested','in_progress','awaiting_confirmation','disputed')"+lock_suffix,(session_id,)).fetchone()
+        if not row:
+            c.rollback(); flash('La séance a déjà été clôturée pendant la vérification.','warning')
+            return redirect(url_for('owner_commerce')+'#sessions')
+        if decision!='cancel_session' and transaction_is_held(c,'tutor_session',session_id):
+            c.rollback(); flash('Cette séance est bloquée dans Gouvernance & sécurité. Libère le blocage avant un paiement ou un remboursement ordinaire. L’annulation du propriétaire avec restitution intégrale reste disponible.','warning')
             return redirect(url_for('owner_governance')+'#transactions')
+        if decision=='cancel_session':
+            cancellation_note=note or 'Annulation décidée par le propriétaire ; remboursement intégral de la caisse non réglée.'
+            amount=max(0,int(row['escrow_tokens'] or 0))
+            if amount <= 0:
+                c.rollback(); flash('Aucun jeton n’est encore en caisse pour cette séance. Vérifie son historique au lieu de créer un remboursement supplémentaire.','danger')
+                return redirect(url_for('owner_commerce')+'#sessions')
+            refund_target=_return_session_amount(c,row,amount,'annulation par le propriétaire : '+cancellation_note)
+            stamp=now()
+            cancelled=c.execute("UPDATE tutor_sessions SET status='cancelled',closed_at=?,owner_decision='owner_cancelled',owner_note=?,owner_override=1,owner_override_reason=?,escrow_tokens=0,tutor_payout_tokens=0,student_refund_tokens=?,settlement_ratio=0 WHERE id=? AND status IN ('requested','in_progress','awaiting_confirmation','disputed')",
+                (stamp,cancellation_note,cancellation_note,amount,session_id))
+            if cancelled.rowcount != 1:
+                c.rollback(); flash('La séance a changé d’état avant l’annulation. Aucun remboursement supplémentaire n’a été appliqué. Recharge le dossier.','warning')
+                return redirect(url_for('owner_commerce')+'#sessions')
+            c.execute("UPDATE tutor_session_reports SET owner_status='refunded',reviewed_by=?,reviewed_at=?,owner_note=? WHERE session_id=? AND owner_status='pending'",(g.user['id'],stamp,cancellation_note,session_id))
+            c.execute('DELETE FROM tutor_session_voice_signals WHERE session_id=?',(session_id,))
+            for live_call in c.execute("SELECT id FROM live_calls WHERE context_type='tutor_session' AND context_id=? AND status IN ('ringing','active')",(session_id,)).fetchall():
+                _live_call_end(c,live_call['id'],reason='Séance annulée par le propriétaire.')
+            append_session_journal(c,session_id,None,'system','Séance annulée par le propriétaire',f'Le propriétaire a annulé la séance à {stamp}. {amount} jeton(s) ont été restitués à l’élève ({"caisse du programme mensuel" if refund_target=="subscription" else "portefeuille"}). Motif : {cancellation_note}')
+            if row['student_request_id']:
+                if row['application_id']:
+                    c.execute("UPDATE tutor_request_applications SET status='pending',updated_at=? WHERE id=? AND status='selected'",(stamp,row['application_id']))
+                c.execute("UPDATE student_tutor_requests SET status='open',selected_application_id=NULL,selected_session_id=NULL,updated_at=? WHERE id=? AND selected_session_id=?",(stamp,row['student_request_id'],session_id))
+            create_notification(c,row['student_id'],'tutor_session_owner_cancelled','Séance annulée — remboursement intégral',f'Le propriétaire a annulé la séance #{session_id}. Les {amount} jeton(s) en caisse ont été rendus à {("la caisse de ton programme mensuel" if refund_target=="subscription" else "ton portefeuille")}. Motif : {cancellation_note}',url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-owner-cancelled:{session_id}:student')
+            create_notification(c,row['tutor_id'],'tutor_session_owner_cancelled','Séance annulée par le propriétaire',f'La séance #{session_id} a été annulée par le propriétaire. Aucun paiement ne sera effectué pour cette séance. Motif : {cancellation_note}',url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-owner-cancelled:{session_id}:tutor')
+            record_platform_event(c,f'tutor-session-owner-cancel:{session_id}','tutor_session_owner_cancel','tutor_session',session_id,row['student_id'],tokens_delta=amount,description=f'Remboursement intégral {amount}; destination={refund_target}; raison={cancellation_note}')
+            log_action('tutor_session_owner_cancel','tutor_session',session_id,f'refund={amount}; destination={refund_target}; note={cancellation_note}')
+            c.commit(); flash(f'Séance #{session_id} annulée. {amount} jeton(s) ont été rendus à l’élève.','success')
+            return redirect(url_for('owner_commerce')+'#sessions')
+        if len(note)<5 or (decision=='partial_payout' and len(note)<10):
+            c.rollback(); flash('Ajoute un motif précis : 5 caractères minimum, et 10 pour confirmer le paiement partiel recommandé par Bot Campus.','danger')
+            return redirect(url_for('owner_commerce')+'#sessions')
         checklists_complete=True
         if row['checklist_flow']=='modern':
             answers=_session_checklist_answers(c,session_id)
             expected_t={key for key,_ in session_checklist_questions(row,'teacher')}
             expected_s={key for key,_ in session_checklist_questions(row,'learner')}
             checklists_complete = expected_t.issubset(set(answers.get(int(row['tutor_id']),{}))) and expected_s.issubset(set(answers.get(int(row['student_id']),{})))
-            if not checklists_complete and decision=='partial_payout':
-                c.rollback(); flash('Le paiement partiel calculé par Bot Campus exige les deux questionnaires privés complets. En cas d’absence de réponse, tu peux rembourser l’élève ou autoriser un paiement total avec dérogation documentée.','danger')
-                return redirect(url_for('owner_commerce')+'#sessions')
             if not checklists_complete and decision=='pay_tutor' and not override_requested:
                 c.rollback(); flash('Les deux questionnaires privés ne sont pas complets. Pour payer malgré cette absence, coche la dérogation explicite et indique un motif détaillé ; le remboursement reste possible.','danger')
                 return redirect(url_for('owner_commerce')+'#sessions')
@@ -8439,6 +8493,10 @@ def owner_resolve_tutor_session(session_id):
         recommendation=calculate_session_settlement_recommendation(c,session_id)
         escrow=max(0,int(row['escrow_tokens'] or 0))
         if decision=='partial_payout':
+            premature=row['status'] in ('requested','in_progress')
+            if (premature or not checklists_complete) and (not override_requested or len(note)<10):
+                c.rollback(); flash('Un paiement partiel avant la fin du créneau ou sans les deux questionnaires reste possible, mais exige une dérogation cochée et un motif détaillé de 10 caractères minimum. Le calcul Bot Campus sera conservé dans l’audit.','danger')
+                return redirect(url_for('owner_commerce')+'#sessions')
             if not 0 < int(recommendation['percent']) < 100 or not 0 < int(recommendation['recommended_tokens']) < escrow:
                 c.rollback(); flash('Le bot ne propose pas de montant partiel significatif pour cette séance. Examine le rapport, puis choisis un paiement complet justifié ou le remboursement.','warning')
                 return redirect(url_for('owner_commerce')+'#sessions')
@@ -8499,8 +8557,16 @@ def owner_resolve_tutor_session(session_id):
         if verify_custom and (row['additional_criteria'] or '').strip():
             c.execute('UPDATE tutor_sessions SET additional_criteria_verified=1 WHERE id=?',(session_id,))
         settlement_ratio=(gross_earned/escrow) if escrow else 0.0
-        c.execute("UPDATE tutor_sessions SET status=?,closed_at=?,owner_decision=?,owner_note=?,owner_override=?,owner_override_reason=?,escrow_tokens=0,tutor_payout_tokens=?,student_refund_tokens=?,settlement_ratio=? WHERE id=? AND status IN ('awaiting_confirmation','disputed')",
-            (status,now(),decision,note,int(override_used or decision=='partial_payout'),note if (override_used or decision=='partial_payout') else '',gross_earned,refund_amount,settlement_ratio,session_id))
+        settlement_stamp=now()
+        # Any owner settlement terminates the session and live calls atomically, including an early decision.
+        c.execute('DELETE FROM tutor_session_voice_signals WHERE session_id=?',(session_id,))
+        for live_call in c.execute("SELECT id FROM live_calls WHERE context_type='tutor_session' AND context_id=? AND status IN ('ringing','active')",(session_id,)).fetchall():
+            _live_call_end(c,live_call['id'],reason='Règlement de la séance par le propriétaire.')
+        settled=c.execute("UPDATE tutor_sessions SET status=?,closed_at=?,owner_decision=?,owner_note=?,owner_override=?,owner_override_reason=?,escrow_tokens=0,tutor_payout_tokens=?,student_refund_tokens=?,settlement_ratio=?,pedagogical_stage=CASE WHEN pedagogical_stage='live' THEN 'assessment' ELSE pedagogical_stage END,tutor_room_ended_at=CASE WHEN tutor_room_ended_at='' OR tutor_room_ended_at IS NULL THEN ? ELSE tutor_room_ended_at END,assessment_released_at=CASE WHEN assessment_released_at='' OR assessment_released_at IS NULL THEN ? ELSE assessment_released_at END WHERE id=? AND status IN ('requested','in_progress','awaiting_confirmation','disputed')",
+            (status,settlement_stamp,decision,note,int(override_used or decision=='partial_payout' or row['status'] in ('requested','in_progress')),note if (override_used or decision=='partial_payout' or row['status'] in ('requested','in_progress')) else '',gross_earned,refund_amount,settlement_ratio,settlement_stamp,settlement_stamp,session_id))
+        if settled.rowcount != 1:
+            c.rollback(); flash('La séance a changé d’état avant le règlement. Aucun versement ou remboursement supplémentaire n’a été conservé. Recharge le dossier.','warning')
+            return redirect(url_for('owner_commerce')+'#sessions')
         c.execute("UPDATE tutor_session_reports SET owner_status=?,reviewed_by=?,reviewed_at=?,owner_note=? WHERE session_id=?",('paid' if decision in ('pay_tutor','partial_payout') else 'refunded',g.user['id'],now(),note,session_id))
         append_session_journal(c,session_id,None,'system','Décision de règlement par le propriétaire',
             f'Décision : {decision}. Bot Campus : recommandation {recommendation["percent"]} %, montant brut gagné {gross_earned}/{escrow}, commission {commission}, net tuteur {net_tutor}, remboursement automatique {refund_amount}. Critères manquants : {"; ".join(missing_requirements) if missing_requirements else "aucun"}. Motif : {note}')
@@ -8697,6 +8763,30 @@ def _chat_retention_worker_loop():
 # Unit tests can turn it off before importing this module.
 if os.environ.get('CAMPUS_DISABLE_CHAT_RETENTION_WORKER', '').strip().lower() not in {'1', 'true', 'yes'}:
     threading.Thread(target=_chat_retention_worker_loop, name='campus-chat-retention', daemon=True).start()
+
+
+def _session_lifecycle_worker_loop():
+    """Poll due tutoring sessions while the web process is alive; request hooks remain the fallback."""
+    while True:
+        time.sleep(5)
+        try:
+            # A request context is used because the existing audit helper records request metadata.
+            # No authenticated identity or user-provided values are attached to this internal run.
+            with app.test_request_context('/_internal/session-lifecycle'):
+                c=get_db()
+                active=c.execute("SELECT id FROM tutor_sessions WHERE status='in_progress' AND pedagogical_stage='live' AND COALESCE(lesson_ends_at,'')<>'' ORDER BY lesson_ends_at LIMIT 100").fetchall()
+                for item in active:
+                    refresh_session_lifecycle(c,int(item['id']))
+                if active:
+                    c.commit()
+        except Exception as exc:
+            app.logger.warning('Worker de fin automatique des séances en échec (%s)',type(exc).__name__)
+
+
+# This daemon runs while the web process is alive. The request-triggered lifecycle hook
+# also catches overdue sessions after a sleeping Render free instance wakes up.
+if os.environ.get('CAMPUS_DISABLE_SESSION_LIFECYCLE_WORKER', '').strip().lower() not in {'1', 'true', 'yes'}:
+    threading.Thread(target=_session_lifecycle_worker_loop, name='campus-session-lifecycle', daemon=True).start()
 
 
 if __name__=='__main__':

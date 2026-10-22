@@ -8,6 +8,7 @@ os.environ['VAGABOND_DB'] = str(Path(TEMP.name) / 'test.sqlite3')
 os.environ['VAGABOND_SECRET_KEY'] = 'test-only-secret-do-not-use-in-production'
 os.environ['VAGABOND_OWNER_REGISTRATION_PIN'] = 'test-owner-registration-key-2026-secure'
 os.environ['CAMPUS_DISABLE_CHAT_RETENTION_WORKER'] = '1'
+os.environ['CAMPUS_DISABLE_SESSION_LIFECYCLE_WORKER'] = '1'
 import app as campus
 
 class CampusSmokeTests(unittest.TestCase):

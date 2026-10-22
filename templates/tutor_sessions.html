@@ -2,7 +2,7 @@
 {% block title %}Séances élève–tuteur — Campus Numérique{% endblock %}
 {% block content %}
 <div class="page-heading">
-  <div><span class="eyebrow">SUIVI DES ENGAGEMENTS</span><h1>Sessions de tutorat</h1><p class="muted">Chaque séance dispose d’un salon privé, d’un journal pédagogique chronologique et d’un suivi des confirmations. Les jetons restent en caisse jusqu’au règlement ou à la décision du propriétaire.</p></div>
+  <div><span class="eyebrow">SUIVI DES ENGAGEMENTS</span><h1>Sessions de tutorat</h1><p class="muted">Chaque séance dispose d’un salon privé et d’un suivi pédagogique. À l’heure prévue, le salon se ferme automatiquement, puis chacun répond séparément aux questions Oui/Non. Les jetons restent en caisse jusqu’à la décision du propriétaire.</p></div>
   {% if commercial_mode %}<a class="button secondary" href="{{ url_for('marketplace') }}">Retour aux offres</a>{% endif %}
 </div>
 {% for s in sessions %}
@@ -30,8 +30,7 @@
   {% if s.accepted_at %}<div class="notice success"><strong>Ton tuteur a accepté</strong><span>Début prévu : {{ s.scheduled_start_label or s.scheduled_start_at }}. Tu recevras une notification lorsque le salon ouvrira.</span></div>{% else %}<p class="muted">En attente de réponse du tuteur.</p>{% endif %}
   <form method="post" action="{{ url_for('tutor_session_action',session_id=s.id) }}"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button class="button secondary" name="action" value="cancel">Annuler et récupérer les jetons</button></form>
   {% elif s.status=='in_progress' %}
-  <p>Chaque participant doit cliquer sur « Terminer » quand il a fini. Le salon se ferme lorsque les deux ont terminé ; ensuite les deux confirment la séance, puis le propriétaire examine le rapport du bot et décide du paiement ou du remboursement.</p>
-  {% if (current_user.id==s.student_id and not s.student_end_at) or (current_user.id==s.tutor_id and not s.tutor_end_at) %}<form method="post" action="{{ url_for('tutor_session_action',session_id=s.id) }}"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button class="button primary" name="action" value="end">✓ Je termine et quitte le salon</button></form>{% else %}<span class="muted">Ta fin est enregistrée. Tu as quitté le salon ; en attente de l’autre participant.</span>{% endif %}
+  <div class="notice"><strong>Séance en cours</strong><span>Le temps imparti est contrôlé automatiquement. À son échéance, le salon se ferme sans bouton « Terminer » et les questionnaires Oui/Non deviennent disponibles.</span></div>
   {% elif s.status=='awaiting_confirmation' %}
   <div class="notice"><strong>Confirme la réalisation de la séance</strong><span>Le bot a préparé son rapport. Aucun paiement n’est automatique : les jetons restent sous le contrôle du propriétaire, qui débloquera le paiement ou remboursera l’élève.</span></div>
   {% if s.checklist_flow=='modern' and current_user.id in [s.student_id,s.tutor_id] %}
@@ -175,7 +174,7 @@
   document.querySelectorAll('[data-session-timing]').forEach(el=>{
     const end=Number(el.dataset.endTs||0), exp=Number(el.dataset.expiryTs||0), stage=el.dataset.stage;
     const endLabel=el.querySelector('[data-live-countdown]'), retention=el.querySelector('[data-student-retention]'); let reloaded=false;
-    function update(){const now=Date.now()/1000;if(endLabel && end){const left=end-now;endLabel.textContent=fmt(left);if(left<=0&&!reloaded){reloaded=true;window.location.reload();}}if(retention&&exp){const left=exp-now;retention.textContent=fmt(left);if(left<=0&&!reloaded){reloaded=true;window.location.reload();}}}
+    function update(){const now=Date.now()/1000;if(endLabel && end){const left=end-now;endLabel.textContent=fmt(left);if(stage==='live' && left<=0&&!reloaded){reloaded=true;window.location.reload();}}if(retention&&exp){const left=exp-now;retention.textContent=fmt(left);if(left<=0&&!reloaded){reloaded=true;window.location.reload();}}}
     update();setInterval(update,1000);
   });
   document.querySelectorAll('form[data-homework-submit]').forEach(form=>{const picker=form.querySelector('input[type=file][name=attachment]');if(!picker)return;const responseFields=Array.from(form.querySelectorAll('[name^=answer_]'));const update=()=>{const fileChosen=!!(picker.files&&picker.files.length);responseFields.forEach(field=>{field.disabled=fileChosen;});};picker.addEventListener('change',update);update();});
