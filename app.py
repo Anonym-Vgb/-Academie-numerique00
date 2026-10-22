@@ -438,6 +438,10 @@ def init_db():
       id INTEGER PRIMARY KEY, student_id INTEGER NOT NULL REFERENCES users(id), tutor_id INTEGER NOT NULL REFERENCES users(id),
       offer_id INTEGER REFERENCES tutor_service_offers(id) ON DELETE SET NULL,
       subject TEXT NOT NULL, duration_hours INTEGER NOT NULL, price_tokens INTEGER NOT NULL CHECK(price_tokens>0),
+      required_evaluations INTEGER NOT NULL DEFAULT 2, required_homeworks INTEGER NOT NULL DEFAULT 1,
+      required_presence_percent INTEGER NOT NULL DEFAULT 30, additional_criteria TEXT NOT NULL DEFAULT '',
+      additional_criteria_verified INTEGER NOT NULL DEFAULT 0,
+      owner_override INTEGER NOT NULL DEFAULT 0, owner_override_reason TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'requested' CHECK(status IN ('requested','in_progress','awaiting_confirmation','settled','refunded','disputed','cancelled')),
       student_end_at TEXT DEFAULT '', tutor_end_at TEXT DEFAULT '', student_confirm INTEGER CHECK(student_confirm IN (0,1)), tutor_confirm INTEGER CHECK(tutor_confirm IN (0,1)),
       escrow_tokens INTEGER NOT NULL CHECK(escrow_tokens>=0), owner_decision TEXT DEFAULT '', owner_note TEXT DEFAULT '',
@@ -488,6 +492,8 @@ def init_db():
       title TEXT NOT NULL, subject TEXT NOT NULL, level TEXT NOT NULL DEFAULT '', description TEXT NOT NULL,
       desired_mode TEXT NOT NULL DEFAULT 'any', duration_hours INTEGER NOT NULL DEFAULT 1 CHECK(duration_hours BETWEEN 1 AND 12),
       max_budget_tokens INTEGER NOT NULL CHECK(max_budget_tokens BETWEEN 1 AND 100000), preferred_time TEXT NOT NULL DEFAULT '',
+      required_evaluations INTEGER NOT NULL DEFAULT 2, required_homeworks INTEGER NOT NULL DEFAULT 1,
+      required_presence_percent INTEGER NOT NULL DEFAULT 30, additional_criteria TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','selected','closed','cancelled')),
       selected_application_id INTEGER, selected_session_id INTEGER REFERENCES tutor_sessions(id) ON DELETE SET NULL,
       created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -618,6 +624,8 @@ def init_db():
       desired_mode TEXT NOT NULL DEFAULT 'video', preferred_days TEXT NOT NULL DEFAULT '', preferred_time TEXT NOT NULL DEFAULT '',
       timezone TEXT NOT NULL DEFAULT 'Africa/Ouagadougou', start_date TEXT NOT NULL, duration_months INTEGER NOT NULL DEFAULT 1 CHECK(duration_months BETWEEN 1 AND 12),
       max_monthly_budget_tokens INTEGER NOT NULL CHECK(max_monthly_budget_tokens BETWEEN 1 AND 1000000), additional_requirements TEXT NOT NULL DEFAULT '',
+      required_evaluations INTEGER NOT NULL DEFAULT 2, required_homeworks INTEGER NOT NULL DEFAULT 1,
+      required_presence_percent INTEGER NOT NULL DEFAULT 30,
       status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','negotiating','accepted','cancelled','completed')),
       selected_application_id INTEGER, subscription_id INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_tutor_subscription_requests_status ON tutor_subscription_requests(status,subject,created_at DESC);
@@ -647,7 +655,10 @@ def init_db():
       session_mode TEXT NOT NULL, preferred_days TEXT NOT NULL DEFAULT '', preferred_time TEXT NOT NULL DEFAULT '',
       timezone TEXT NOT NULL DEFAULT 'Africa/Ouagadougou', start_date TEXT NOT NULL, duration_months INTEGER NOT NULL DEFAULT 1,
       monthly_price_tokens INTEGER NOT NULL CHECK(monthly_price_tokens>0), monthly_escrow_tokens INTEGER NOT NULL DEFAULT 0 CHECK(monthly_escrow_tokens>=0),
-      period_start TEXT NOT NULL, period_end TEXT NOT NULL, term_end_date TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','renewal_due','cancelled','completed')),
+      period_start TEXT NOT NULL, period_end TEXT NOT NULL, term_end_date TEXT NOT NULL DEFAULT '',
+      required_evaluations INTEGER NOT NULL DEFAULT 2, required_homeworks INTEGER NOT NULL DEFAULT 1,
+      required_presence_percent INTEGER NOT NULL DEFAULT 30,
+      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','renewal_due','cancelled','completed')),
       created_at TEXT NOT NULL, updated_at TEXT NOT NULL, cancelled_at TEXT DEFAULT '');
     CREATE INDEX IF NOT EXISTS idx_tutor_monthly_subscriptions_student ON tutor_monthly_subscriptions(student_id,status,period_end);
     CREATE INDEX IF NOT EXISTS idx_tutor_monthly_subscriptions_tutor ON tutor_monthly_subscriptions(tutor_id,status,period_end);
@@ -706,8 +717,34 @@ def init_db():
     for col,definition in {'session_mode': "TEXT NOT NULL DEFAULT 'video'", 'availability_text': "TEXT NOT NULL DEFAULT ''"}.items():
         if col not in offer_columns: conn.execute(f'ALTER TABLE tutor_service_offers ADD COLUMN {col} {definition}')
     session_columns={row[1] for row in conn.execute('PRAGMA table_info(tutor_sessions)').fetchall()}
-    for col,definition in {'session_mode': "TEXT NOT NULL DEFAULT 'video'", 'student_request_id': "INTEGER", 'application_id': "INTEGER", 'scheduled_start_at': "TEXT NOT NULL DEFAULT ''", 'subscription_id': "INTEGER REFERENCES tutor_monthly_subscriptions(id) ON DELETE SET NULL"}.items():
+    for col,definition in {
+        'session_mode': "TEXT NOT NULL DEFAULT 'video'", 'student_request_id': "INTEGER", 'application_id': "INTEGER",
+        'scheduled_start_at': "TEXT NOT NULL DEFAULT ''", 'subscription_id': "INTEGER REFERENCES tutor_monthly_subscriptions(id) ON DELETE SET NULL",
+        'required_evaluations': "INTEGER NOT NULL DEFAULT 2", 'required_homeworks': "INTEGER NOT NULL DEFAULT 1",
+        'required_presence_percent': "INTEGER NOT NULL DEFAULT 30", 'additional_criteria': "TEXT NOT NULL DEFAULT ''",
+        'additional_criteria_verified': "INTEGER NOT NULL DEFAULT 0", 'owner_override': "INTEGER NOT NULL DEFAULT 0",
+        'owner_override_reason': "TEXT NOT NULL DEFAULT ''"
+    }.items():
         if col not in session_columns: conn.execute(f'ALTER TABLE tutor_sessions ADD COLUMN {col} {definition}')
+    # Individual session requests preserve the student's own acceptance criteria.
+    request_columns={row[1] for row in conn.execute('PRAGMA table_info(student_tutor_requests)').fetchall()}
+    for col,definition in {
+        'required_evaluations': "INTEGER NOT NULL DEFAULT 2", 'required_homeworks': "INTEGER NOT NULL DEFAULT 1",
+        'required_presence_percent': "INTEGER NOT NULL DEFAULT 30", 'additional_criteria': "TEXT NOT NULL DEFAULT ''"
+    }.items():
+        if col not in request_columns: conn.execute(f'ALTER TABLE student_tutor_requests ADD COLUMN {col} {definition}')
+    subscription_request_columns={row[1] for row in conn.execute('PRAGMA table_info(tutor_subscription_requests)').fetchall()}
+    for col,definition in {
+        'required_evaluations': "INTEGER NOT NULL DEFAULT 2", 'required_homeworks': "INTEGER NOT NULL DEFAULT 1",
+        'required_presence_percent': "INTEGER NOT NULL DEFAULT 30"
+    }.items():
+        if col not in subscription_request_columns: conn.execute(f'ALTER TABLE tutor_subscription_requests ADD COLUMN {col} {definition}')
+    monthly_columns={row[1] for row in conn.execute('PRAGMA table_info(tutor_monthly_subscriptions)').fetchall()}
+    for col,definition in {
+        'required_evaluations': "INTEGER NOT NULL DEFAULT 2", 'required_homeworks': "INTEGER NOT NULL DEFAULT 1",
+        'required_presence_percent': "INTEGER NOT NULL DEFAULT 30"
+    }.items():
+        if col not in monthly_columns: conn.execute(f'ALTER TABLE tutor_monthly_subscriptions ADD COLUMN {col} {definition}')
     workspace_columns={row[1] for row in conn.execute('PRAGMA table_info(tutor_workspaces)').fetchall()}
     if 'tutor_session_id' not in workspace_columns:
         conn.execute('ALTER TABLE tutor_workspaces ADD COLUMN tutor_session_id INTEGER REFERENCES tutor_sessions(id) ON DELETE CASCADE')
@@ -1859,12 +1896,15 @@ def _utc_dt(value):
         return None
 
 
-def session_pedagogy_check(c, session_id):
-    """Return objective requirements blocking an owner's tutor payout."""
+def session_pedagogy_check(c, session_id, additional_criteria_verified=False):
+    """Return the agreed, per-session criteria that need owner review before settlement."""
     missing=[]
-    row=c.execute('SELECT tutor_id,student_id,lesson_started_at,duration_hours FROM tutor_sessions WHERE id=?',(session_id,)).fetchone()
+    row=c.execute('SELECT * FROM tutor_sessions WHERE id=?',(session_id,)).fetchone()
     if not row:
         return ['Séance introuvable.']
+    required_evaluations=max(0,min(2,int(row['required_evaluations'] if row['required_evaluations'] is not None else 2)))
+    required_homeworks=max(0,min(2,int(row['required_homeworks'] if row['required_homeworks'] is not None else 1)))
+    required_presence_percent=max(0,min(100,int(row['required_presence_percent'] if row['required_presence_percent'] is not None else setting_int('tutor_session_presence_min_percent',30))))
     lesson=c.execute('SELECT title,objectives,content FROM tutor_session_lessons WHERE session_id=?',(session_id,)).fetchone()
     if not lesson or len((lesson['content'] or '').strip()) < 120 or len((lesson['objectives'] or '').strip()) < 10:
         missing.append('le mini-cours (objectifs et contenu pédagogique suffisamment détaillé)')
@@ -1872,45 +1912,63 @@ def session_pedagogy_check(c, session_id):
     if start:
         tutor_entries=c.execute("SELECT COUNT(*) FROM tutor_session_journal WHERE session_id=? AND author_id=? AND entry_type IN ('progress','exercise','feedback') AND created_at>=?",(session_id,row['tutor_id'],start)).fetchone()[0]
         tutor_messages=c.execute("SELECT COUNT(*) FROM tutor_session_messages WHERE session_id=? AND sender_id=? AND created_at>=?",(session_id,row['tutor_id'],start)).fetchone()[0]
-        # Presence is measured only from same-site page heartbeats; it is not proof of attention.
-        min_presence_percent=max(0,min(100,setting_int('tutor_session_presence_min_percent',30)))
-        if min_presence_percent>0:
+        if required_presence_percent>0:
             presence=c.execute('SELECT visible_seconds,last_page FROM tutor_session_presence WHERE session_id=? AND user_id=?',(session_id,row['tutor_id'])).fetchone()
             observed=int(presence['visible_seconds'] or 0) if presence else 0
-            required=int(max(1,int(row['duration_hours'] or 1)*3600)*min_presence_percent/100)
+            required=int(max(1,int(row['duration_hours'] or 1)*3600)*required_presence_percent/100)
             if observed<required:
-                missing.append(f'présence du tuteur dans la page de séance visible : {observed//60} min constatées sur au moins {max(1,required//60)} min requises ({min_presence_percent} % du créneau)')
+                missing.append(f'présence de la page du tuteur : {observed//60} min sur au moins {max(1,required//60)} min ({required_presence_percent} % du créneau)')
+        # If the session has ended, compare observed session span with the agreed duration.
+        end_value=row['tutor_room_ended_at'] or row['lesson_ends_at'] or ''
+        end_dt=_utc_dt(end_value)
+        start_dt=_utc_dt(start)
+        ended=bool(row['status'] in ('awaiting_confirmation','disputed','settled','refunded') or row['student_end_at'] or row['tutor_end_at'])
+        if ended and start_dt and end_dt:
+            elapsed=max(0,int((end_dt-start_dt).total_seconds()))
+            expected=max(1,int(row['duration_hours'] or 1))*3600
+            if elapsed < expected:
+                missing.append(f'durée effective estimée : {elapsed//60} min sur {int(row["duration_hours"] or 1)} h convenues')
+        if tutor_entries < 1:
+            missing.append('au moins une entrée de journal pédagogique rédigée par le tuteur pendant la séance')
+        if tutor_messages < 1:
+            missing.append('au moins une intervention du tuteur dans le salon synchrone')
     else:
+        if row['status'] in ('awaiting_confirmation','disputed','settled','refunded'):
+            missing.append('heure de démarrage officielle enregistrée')
         tutor_entries=0; tutor_messages=0
-    if tutor_entries < 1:
-        missing.append('au moins une entrée de journal rédigée par le tuteur pendant la séance')
-    if tutor_messages < 1:
-        missing.append('au moins une intervention du tuteur dans le salon synchrone')
     tasks=c.execute("SELECT * FROM tutor_session_assessment_items WHERE session_id=? AND status='published' ORDER BY kind,slot_no",(session_id,)).fetchall()
     min_eval=setting_int('tutor_session_evaluation_min_questions',5)
     min_homework=setting_int('tutor_session_homework_min_questions',10)
     evaluations={int(a['slot_no']):a for a in tasks if a['kind']=='evaluation'}
-    for slot,label in ((1,'première évaluation'),(2,'deuxième évaluation')):
+    for slot in range(1,required_evaluations+1):
         item=evaluations.get(slot)
         try: questions=json.loads(item['questions_json']) if item else []
         except (ValueError,TypeError): questions=[]
         if not item or len(questions)<min_eval:
-            missing.append(f'{label} publiée avec au moins {min_eval} questions complètes')
+            missing.append(f'évaluation {slot} publiée avec au moins {min_eval} questions complètes')
         elif any(not str(q.get('prompt','')).strip() or not str(q.get('expected_answer','')).strip() or not str(q.get('explanation','')).strip() for q in questions):
-            missing.append(f'{label} avec réponse attendue et explication pour chaque question')
-    homework=next((a for a in tasks if a['kind']=='homework' and int(a['slot_no'])==1),None)
-    try: homework_questions=json.loads(homework['questions_json']) if homework else []
-    except (ValueError,TypeError): homework_questions=[]
-    if not homework or len(homework_questions)<min_homework:
-        missing.append(f'au moins un devoir publié avec {min_homework} questions complètes')
-    elif any(not str(q.get('prompt','')).strip() or not str(q.get('expected_answer','')).strip() or not str(q.get('explanation','')).strip() for q in homework_questions):
-        missing.append('le devoir doit avoir une réponse attendue et une explication pour chaque question')
+            missing.append(f'évaluation {slot} avec réponse attendue et explication pour chaque question')
+    homework_items={int(a['slot_no']):a for a in tasks if a['kind']=='homework'}
+    for slot in range(1,required_homeworks+1):
+        item=homework_items.get(slot)
+        try: questions=json.loads(item['questions_json']) if item else []
+        except (ValueError,TypeError): questions=[]
+        if not item or len(questions)<min_homework:
+            missing.append(f'devoir {slot} publié avec au moins {min_homework} questions complètes')
+        elif any(not str(q.get('prompt','')).strip() or not str(q.get('expected_answer','')).strip() or not str(q.get('explanation','')).strip() for q in questions):
+            missing.append(f'devoir {slot} avec réponse attendue et explication pour chaque question')
+    custom_verified=bool(additional_criteria_verified or row['additional_criteria_verified'])
+    if (row['additional_criteria'] or '').strip() and not custom_verified:
+        missing.append('critères supplémentaires demandés : vérification manuelle du propriétaire')
     return missing
 
 
 def session_preparation_check(c, session_id):
     """Requirements that must be completed before the tutor can press START."""
     missing=[]
+    row=c.execute('SELECT * FROM tutor_sessions WHERE id=?',(session_id,)).fetchone()
+    if not row:
+        return ['Séance introuvable.']
     lesson=c.execute('SELECT objectives,content FROM tutor_session_lessons WHERE session_id=?',(session_id,)).fetchone()
     if not lesson or len((lesson['objectives'] or '').strip())<10 or len((lesson['content'] or '').strip())<120:
         missing.append('mini-cours avec objectifs et au moins 120 caractères de contenu')
@@ -1918,17 +1976,20 @@ def session_preparation_check(c, session_id):
     items={(r['kind'],int(r['slot_no'])):r for r in tasks}
     min_eval=setting_int('tutor_session_evaluation_min_questions',5)
     min_homework=setting_int('tutor_session_homework_min_questions',10)
-    for slot,label in ((1,'première évaluation'),(2,'deuxième évaluation')):
+    required_evaluations=max(0,min(2,int(row['required_evaluations'] if row['required_evaluations'] is not None else 2)))
+    required_homeworks=max(0,min(2,int(row['required_homeworks'] if row['required_homeworks'] is not None else 1)))
+    for slot in range(1,required_evaluations+1):
         item=items.get(('evaluation',slot))
         try: questions=json.loads(item['questions_json']) if item else []
-        except (TypeError,ValueError): questions=[]
+        except (ValueError,TypeError): questions=[]
         if not item or len(questions)<min_eval or any(not str(q.get('prompt','')).strip() or not str(q.get('expected_answer','')).strip() or not str(q.get('explanation','')).strip() for q in questions):
-            missing.append(f'{label} complète (minimum {min_eval} questions)')
-    item=items.get(('homework',1))
-    try: questions=json.loads(item['questions_json']) if item else []
-    except (TypeError,ValueError): questions=[]
-    if not item or len(questions)<min_homework or any(not str(q.get('prompt','')).strip() or not str(q.get('expected_answer','')).strip() or not str(q.get('explanation','')).strip() for q in questions):
-        missing.append(f'un devoir complet (minimum {min_homework} questions)')
+            missing.append(f'évaluation {slot} complète (minimum {min_eval} questions)')
+    for slot in range(1,required_homeworks+1):
+        item=items.get(('homework',slot))
+        try: questions=json.loads(item['questions_json']) if item else []
+        except (ValueError,TypeError): questions=[]
+        if not item or len(questions)<min_homework or any(not str(q.get('prompt','')).strip() or not str(q.get('expected_answer','')).strip() or not str(q.get('explanation','')).strip() for q in questions):
+            missing.append(f'devoir {slot} complet (minimum {min_homework} questions)')
     return missing
 
 
@@ -1954,6 +2015,11 @@ def generate_tutor_session_report(c, session_id):
     student_presence=next((p for p in presence if p['user_id']==int(row['student_id'])),None)
     details={
         'session_id':int(session_id),'subject':row['subject'],'duration_hours':int(row['duration_hours']),
+        'required_evaluations':int(row['required_evaluations'] if row['required_evaluations'] is not None else 2),
+        'required_homeworks':int(row['required_homeworks'] if row['required_homeworks'] is not None else 1),
+        'required_presence_percent':int(row['required_presence_percent'] if row['required_presence_percent'] is not None else setting_int('tutor_session_presence_min_percent',30)),
+        'additional_criteria':row['additional_criteria'] or '',
+        'additional_criteria_verified':bool(row['additional_criteria_verified']),
         'scheduled_start_at':row['scheduled_start_at'] or '', 'lesson_started_at':row['lesson_started_at'] or '',
         'lesson_ends_at':row['lesson_ends_at'] or '', 'student_confirm':row['student_confirm'], 'tutor_confirm':row['tutor_confirm'],
         'pedagogical_missing':missing,'published_evaluations':len(evaluations),'published_homeworks':len(homework),
@@ -1967,11 +2033,11 @@ def generate_tutor_session_report(c, session_id):
     }
     pedagogical_compliant=0 if missing else 1
     if row['student_confirm']==1 and row['tutor_confirm']==1 and pedagogical_compliant:
-        summary='Les deux participants ont confirmé la réalisation. Les contrôles pédagogiques requis sont présents. Paiement toujours bloqué en caisse jusqu’à la décision explicite du propriétaire.'
+        summary=f'Les deux participants ont confirmé la réalisation. Les critères choisis par l’élève sont satisfaits : durée {details["duration_hours"]} h, {details["required_evaluations"]} évaluation(s), {details["required_homeworks"]} devoir(s), présence page minimale {details["required_presence_percent"]} %. Paiement toujours bloqué en caisse jusqu’à la décision explicite du propriétaire.'
     elif row['student_confirm']==1 and row['tutor_confirm']==1:
-        summary='Les deux participants ont confirmé la réalisation, mais un ou plusieurs contrôles pédagogiques sont incomplets. Le paiement reste bloqué ; examen du propriétaire requis.'
+        summary='Les deux participants ont confirmé la réalisation, mais un ou plusieurs critères convenus sont incomplets. Le paiement reste bloqué ; examen du propriétaire requis.'
     else:
-        summary='Les réponses de confirmation ne sont pas toutes positives. Le bot recommande de rembourser l’élève, sauf examen du dossier par le propriétaire.'
+        summary='Les réponses de confirmation ne sont pas toutes positives. Le bot recommande un examen propriétaire ; le remboursement reste disponible selon la décision humaine.'
     summary += f" Présence technique détectée : tuteur {details['tutor_seen_seconds']} s ; élève {details['student_seen_seconds']} s. Cette mesure indique la visibilité de la page synchronisée, pas l’attention réelle."
     c.execute("INSERT INTO tutor_session_reports(session_id,summary,details_json,pedagogical_compliant,student_confirm,tutor_confirm,owner_status,generated_at) VALUES(?,?,?,?,?,?, 'pending', ?) ON CONFLICT(session_id) DO UPDATE SET summary=excluded.summary,details_json=excluded.details_json,pedagogical_compliant=excluded.pedagogical_compliant,student_confirm=excluded.student_confirm,tutor_confirm=excluded.tutor_confirm,owner_status=CASE WHEN tutor_session_reports.owner_status IN ('paid','refunded') THEN tutor_session_reports.owner_status ELSE 'pending' END,generated_at=excluded.generated_at",
       (session_id,summary,json.dumps(details,ensure_ascii=False),pedagogical_compliant,row['student_confirm'],row['tutor_confirm'],now()))
@@ -6471,6 +6537,13 @@ def toggle_tutor_offer(offer_id):
 def engage_tutor(offer_id):
     c=get_db()
     try:
+        required_evaluations=int(request.form.get('required_evaluations','1'))
+        required_homeworks=int(request.form.get('required_homeworks','1'))
+        required_presence_percent=int(request.form.get('required_presence_percent','30'))
+    except ValueError: abort(400)
+    additional_criteria=request.form.get('additional_criteria','').strip()[:1500]
+    if required_evaluations not in (0,1,2) or required_homeworks not in (0,1,2) or not 0<=required_presence_percent<=100: abort(400)
+    try:
         c.execute('BEGIN IMMEDIATE')
         offer=c.execute("SELECT o.*,u.status AS tutor_status,u.role,p.status AS profile_status,d.status AS document_status FROM tutor_service_offers o JOIN users u ON u.id=o.tutor_id JOIN tutor_profiles p ON p.user_id=u.id JOIN tutor_private_documents d ON d.tutor_id=u.id WHERE o.id=? AND o.active=1",(offer_id,)).fetchone()
         if not offer or offer['role']!='teacher' or offer['tutor_status']!='approved' or offer['profile_status']!='approved' or offer['document_status']!='approved': c.rollback(); abort(404)
@@ -6482,7 +6555,8 @@ def engage_tutor(offer_id):
         debit=c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=? AND token_balance>=?',(offer['price_tokens'],g.user['id'],offer['price_tokens']))
         if debit.rowcount!=1:
             c.rollback(); flash('Solde de jetons insuffisant. Achète des jetons dans ton portefeuille.','warning'); return redirect(url_for('wallet'))
-        cur=c.execute('INSERT INTO tutor_sessions(student_id,tutor_id,offer_id,subject,duration_hours,price_tokens,status,escrow_tokens,session_mode,created_at) VALUES(?,?,?,?,?,? ,\'requested\',?,?,?)',(g.user['id'],offer['tutor_id'],offer_id,offer['subject'],offer['duration_hours'],offer['price_tokens'],offer['price_tokens'],offer['session_mode'] or 'video',now()))
+        cur=c.execute('''INSERT INTO tutor_sessions(student_id,tutor_id,offer_id,subject,duration_hours,price_tokens,status,escrow_tokens,session_mode,required_evaluations,required_homeworks,required_presence_percent,additional_criteria,created_at)
+            VALUES(?,?,?,?,?,?,'requested',?,?,?,?,?,?,?)''',(g.user['id'],offer['tutor_id'],offer_id,offer['subject'],offer['duration_hours'],offer['price_tokens'],offer['price_tokens'],offer['session_mode'] or 'video',required_evaluations,required_homeworks,required_presence_percent,additional_criteria,now()))
         sid=cur.lastrowid
         append_session_journal(c,sid,None,'system','Demande de séance créée',f"Sujet : {offer['subject']} ; durée prévue : {offer['duration_hours']} h ; tarif réservé : {offer['price_tokens']} jetons. Les jetons sont placés en caisse jusqu’à la confirmation conjointe.")
         c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(g.user['id'],-offer['price_tokens'],'tutor_session_escrow','tutor_session',sid,now()))
@@ -6544,9 +6618,13 @@ def tutor_subscriptions():
             hours=max(1,min(8,int(request.form.get('hours_per_session','1'))))
             duration_months=max(1,min(12,int(request.form.get('duration_months','1'))))
             budget=max(1,min(1000000,int(request.form.get('max_monthly_budget_tokens','100'))))
+            required_evaluations=int(request.form.get('required_evaluations','1'))
+            required_homeworks=int(request.form.get('required_homeworks','1'))
+            required_presence_percent=int(request.form.get('required_presence_percent','30'))
             parsed_start=datetime.fromisoformat(start_date).date()
         except (ValueError,TypeError): abort(400)
         if mode not in {'any','video','audio','private_room','video_private_room','audio_private_room'}: abort(400)
+        if required_evaluations not in (0,1,2) or required_homeworks not in (0,1,2) or not 0<=required_presence_percent<=100: abort(400)
         if not title or len(subject)<2 or len(goals)<20:
             flash('Renseigne le titre, la matière et des objectifs détaillés (20 caractères minimum).','danger'); return redirect(url_for('tutor_subscriptions'))
         current_date=datetime.now(timezone.utc).date()
@@ -6555,8 +6633,8 @@ def tutor_subscriptions():
         existing=c.execute("SELECT COUNT(*) FROM tutor_subscription_requests WHERE student_id=? AND status IN ('open','negotiating')",(g.user['id'],)).fetchone()[0]
         if existing>=5:
             flash('Tu as déjà cinq propositions de programme ouvertes. Traite-en une avant d’en publier une autre.','warning'); return redirect(url_for('tutor_subscriptions'))
-        cur=c.execute('''INSERT INTO tutor_subscription_requests(student_id,title,subject,level,goals,sessions_per_week,hours_per_session,desired_mode,preferred_days,preferred_time,timezone,start_date,duration_months,max_monthly_budget_tokens,additional_requirements,status,created_at,updated_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?,?)''',(g.user['id'],title,subject,level,goals,sessions_per_week,hours,mode,days,preferred_time,timezone_name,start_date,duration_months,budget,additional,now(),now()))
+        cur=c.execute('''INSERT INTO tutor_subscription_requests(student_id,title,subject,level,goals,sessions_per_week,hours_per_session,desired_mode,preferred_days,preferred_time,timezone,start_date,duration_months,max_monthly_budget_tokens,additional_requirements,required_evaluations,required_homeworks,required_presence_percent,status,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?,?)''',(g.user['id'],title,subject,level,goals,sessions_per_week,hours,mode,days,preferred_time,timezone_name,start_date,duration_months,budget,additional,required_evaluations,required_homeworks,required_presence_percent,now(),now()))
         rid=cur.lastrowid
         tutors=c.execute("SELECT u.id FROM users u JOIN tutor_profiles p ON p.user_id=u.id JOIN tutor_private_documents d ON d.tutor_id=u.id WHERE u.role='teacher' AND u.status='approved' AND p.status='approved' AND d.status='approved' ORDER BY p.updated_at DESC LIMIT 100").fetchall()
         for tutor in tutors:
@@ -6706,7 +6784,7 @@ def tutor_subscription_choose(application_id):
     c=get_db()
     try:
         c.execute('BEGIN IMMEDIATE')
-        approw=c.execute("SELECT a.*,r.student_id,r.id AS request_id,r.subject,r.level,r.goals,r.status AS request_status,u.status AS tutor_account_status FROM tutor_subscription_applications a JOIN tutor_subscription_requests r ON r.id=a.request_id JOIN users u ON u.id=a.tutor_id WHERE a.id=?",(application_id,)).fetchone()
+        approw=c.execute("SELECT a.*,r.student_id,r.id AS request_id,r.subject,r.level,r.goals,r.status AS request_status,r.required_evaluations,r.required_homeworks,r.required_presence_percent,u.status AS tutor_account_status FROM tutor_subscription_applications a JOIN tutor_subscription_requests r ON r.id=a.request_id JOIN users u ON u.id=a.tutor_id WHERE a.id=?",(application_id,)).fetchone()
         if not approw or int(approw['student_id'])!=int(g.user['id']): c.rollback(); abort(404)
         if approw['request_status'] not in ('open','negotiating') or approw['status']!='pending' or approw['last_proposer_role']!='teacher': c.rollback(); flash('Le tuteur doit encore répondre à ta dernière contre-proposition avant que tu puisses accepter.','warning'); return redirect(url_for('tutor_subscriptions'))
         start_date=approw['start_date']; period_end=_month_offset(start_date,1); term_end=_month_offset(start_date,int(approw['duration_months'])); price=int(approw['monthly_price_tokens'])
@@ -6721,7 +6799,7 @@ def tutor_subscription_choose(application_id):
         debit=c.execute('UPDATE users SET token_balance=token_balance-? WHERE id=? AND token_balance>=?',(price,g.user['id'],price))
         if debit.rowcount!=1: c.rollback(); flash('Le solde vient de changer. Recharge la page puis réessaie.','warning'); return redirect(url_for('wallet'))
         c.execute("INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)",(g.user['id'],-price,'tutor_monthly_subscription_escrow','tutor_subscription_request',approw['request_id'],now()))
-        cur=c.execute("INSERT INTO tutor_monthly_subscriptions(request_id,application_id,student_id,tutor_id,subject,level,goals,sessions_per_week,hours_per_session,session_mode,preferred_days,preferred_time,timezone,start_date,duration_months,monthly_price_tokens,monthly_escrow_tokens,period_start,period_end,term_end_date,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'active',?,?)",(approw['request_id'],application_id,g.user['id'],approw['tutor_id'],approw['subject'],approw['level'],approw['goals'],approw['sessions_per_week'],approw['hours_per_session'],approw['session_mode'],approw['preferred_days'],approw['preferred_time'],approw['timezone'],start_date,approw['duration_months'],price,price,start_date,period_end,term_end,now(),now()))
+        cur=c.execute("INSERT INTO tutor_monthly_subscriptions(request_id,application_id,student_id,tutor_id,subject,level,goals,sessions_per_week,hours_per_session,session_mode,preferred_days,preferred_time,timezone,start_date,duration_months,monthly_price_tokens,monthly_escrow_tokens,period_start,period_end,term_end_date,required_evaluations,required_homeworks,required_presence_percent,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'active',?,?)",(approw['request_id'],application_id,g.user['id'],approw['tutor_id'],approw['subject'],approw['level'],approw['goals'],approw['sessions_per_week'],approw['hours_per_session'],approw['session_mode'],approw['preferred_days'],approw['preferred_time'],approw['timezone'],start_date,approw['duration_months'],price,price,start_date,period_end,term_end,approw['required_evaluations'],approw['required_homeworks'],approw['required_presence_percent'],now(),now()))
         sub_id=cur.lastrowid
         c.execute("UPDATE tutor_subscription_requests SET status='accepted',selected_application_id=?,subscription_id=?,updated_at=? WHERE id=?",(application_id,sub_id,now(),approw['request_id']))
         c.execute("UPDATE tutor_subscription_applications SET status=CASE WHEN id=? THEN 'selected' ELSE 'rejected' END,updated_at=? WHERE request_id=?",(application_id,now(),approw['request_id']))
@@ -6760,9 +6838,9 @@ def tutor_subscription_book_session(subscription_id):
         if int(sub['monthly_escrow_tokens'])<per_session: c.rollback(); flash('La caisse mensuelle ne dispose plus de suffisamment de jetons. Renouvelle ou contacte le propriétaire.','warning'); return redirect(url_for('tutor_subscriptions')+f'#subscription-{subscription_id}')
         dec=c.execute('UPDATE tutor_monthly_subscriptions SET monthly_escrow_tokens=monthly_escrow_tokens-?,updated_at=? WHERE id=? AND monthly_escrow_tokens>=?',(per_session,now(),subscription_id,per_session))
         if dec.rowcount!=1: c.rollback(); flash('Le solde du programme a changé. Réessaie.','warning'); return redirect(url_for('tutor_subscriptions')+f'#subscription-{subscription_id}')
-        cur=c.execute("INSERT INTO tutor_sessions(student_id,tutor_id,offer_id,subject,duration_hours,price_tokens,status,escrow_tokens,session_mode,subscription_id,scheduled_start_at,created_at) VALUES(?,?,NULL,?,?,?,'requested',?,?,?,?,?)",(sub['student_id'],sub['tutor_id'],sub['subject'],sub['hours_per_session'],per_session,per_session,sub['session_mode'],subscription_id,scheduled.isoformat(timespec='seconds'),now()))
+        cur=c.execute("INSERT INTO tutor_sessions(student_id,tutor_id,offer_id,subject,duration_hours,price_tokens,status,escrow_tokens,session_mode,subscription_id,scheduled_start_at,required_evaluations,required_homeworks,required_presence_percent,created_at) VALUES(?,?,NULL,?,?,?,'requested',?,?,?,?,?,?,?,?)",(sub['student_id'],sub['tutor_id'],sub['subject'],sub['hours_per_session'],per_session,per_session,sub['session_mode'],subscription_id,scheduled.isoformat(timespec='seconds'),sub['required_evaluations'],sub['required_homeworks'],sub['required_presence_percent'],now()))
         sid=cur.lastrowid
-        create_notification(c,sub['tutor_id'],'tutor_subscription_session_booked','Nouvelle séance du programme mensuel',f'Une séance de {sub["subject"]} est réservée le {scheduled.isoformat(timespec="minutes")}. Accepte, prépare les trois ressources et lance-la à l’heure prévue.',url_for('tutor_sessions')+f'#session-{sid}',f'tutor-subscription-booked:{sid}')
+        create_notification(c,sub['tutor_id'],'tutor_subscription_session_booked','Nouvelle séance du programme mensuel',f'Une séance de {sub["subject"]} est réservée le {scheduled.isoformat(timespec="minutes")}. Accepte, prépare le mini-cours, {int(sub["required_evaluations"] or 0)} évaluation(s) et {int(sub["required_homeworks"] or 0)} devoir(s), puis lance-la à l’heure prévue.',url_for('tutor_sessions')+f'#session-{sid}',f'tutor-subscription-booked:{sid}')
         create_notification(c,sub['student_id'],'tutor_subscription_session_booked','Séance réservée',f'Ta séance est réservée le {scheduled.isoformat(timespec="minutes")}. Le tuteur doit l’accepter avant de la démarrer.',url_for('tutor_sessions')+f'#session-{sid}',f'tutor-subscription-booked-student:{sid}')
         append_session_journal(c,sid,None,'system','Séance réservée via abonnement mensuel',f'Programme #{subscription_id}; coût alloué depuis la caisse mensuelle : {per_session} jetons.')
         log_action('tutor_subscription_session_booked','tutor_session',sid,f'subscription={subscription_id}; tokens={per_session}')
@@ -6874,7 +6952,12 @@ def tutor_market_requests():
         try:
             duration_hours=max(1,min(12,int(request.form.get('duration_hours','1'))))
             budget=max(1,min(100000,int(request.form.get('max_budget_tokens','10'))))
+            required_evaluations=int(request.form.get('required_evaluations','1'))
+            required_homeworks=int(request.form.get('required_homeworks','1'))
+            required_presence_percent=int(request.form.get('required_presence_percent','30'))
         except ValueError: abort(400)
+        additional_criteria=request.form.get('additional_criteria','').strip()[:1500]
+        if required_evaluations not in (0,1,2) or required_homeworks not in (0,1,2) or not 0<=required_presence_percent<=100: abort(400)
         if desired_mode not in {'any','video','audio','private_room','video_private_room','audio_private_room'}: abort(400)
         if len(title)<4 or len(subject)<2 or len(description)<20:
             flash('Indique un titre, une matière et une description suffisamment précise (20 caractères minimum).','danger')
@@ -6883,8 +6966,8 @@ def tutor_market_requests():
         if open_count>=8:
             flash('Tu as déjà huit demandes ouvertes. Ferme une demande ancienne avant d’en publier une nouvelle.','warning')
             return redirect(url_for('tutor_market_requests'))
-        cur=c.execute('''INSERT INTO student_tutor_requests(student_id,title,subject,level,description,desired_mode,duration_hours,max_budget_tokens,preferred_time,status,created_at,updated_at)
-            VALUES(?,?,?,?,?,?,?,?,?,'open',?,?)''',(g.user['id'],title,subject,level,description,desired_mode,duration_hours,budget,preferred_time,now(),now()))
+        cur=c.execute('''INSERT INTO student_tutor_requests(student_id,title,subject,level,description,desired_mode,duration_hours,max_budget_tokens,preferred_time,required_evaluations,required_homeworks,required_presence_percent,additional_criteria,status,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?,?)''',(g.user['id'],title,subject,level,description,desired_mode,duration_hours,budget,preferred_time,required_evaluations,required_homeworks,required_presence_percent,additional_criteria,now(),now()))
         request_id=cur.lastrowid
         tutors=c.execute("""SELECT u.id FROM users u JOIN tutor_profiles p ON p.user_id=u.id
             JOIN tutor_private_documents d ON d.tutor_id=u.id WHERE u.role='teacher' AND u.status='approved'
@@ -6972,7 +7055,8 @@ def tutor_market_choose_application(application_id):
     try:
         c.execute('BEGIN IMMEDIATE')
         approw=c.execute('''SELECT a.*,r.student_id,r.title AS request_title,r.subject AS request_subject,r.status AS request_status,
-            r.desired_mode,r.max_budget_tokens,r.id AS request_id,u.status AS tutor_status,u.role AS tutor_role
+            r.desired_mode,r.max_budget_tokens,r.duration_hours AS requested_duration_hours,r.required_evaluations,r.required_homeworks,
+            r.required_presence_percent,r.additional_criteria,r.id AS request_id,u.status AS tutor_status,u.role AS tutor_role
             FROM tutor_request_applications a JOIN student_tutor_requests r ON r.id=a.request_id
             JOIN users u ON u.id=a.tutor_id WHERE a.id=?''',(application_id,)).fetchone()
         if not approw or int(approw['student_id'])!=int(g.user['id']):
@@ -7001,8 +7085,8 @@ def tutor_market_choose_application(application_id):
         if updated.rowcount!=1:
             c.rollback(); flash('Solde insuffisant. Ajoute des jetons à ton portefeuille avant de choisir cette proposition.','warning')
             return redirect(url_for('wallet'))
-        cur=c.execute('''INSERT INTO tutor_sessions(student_id,tutor_id,offer_id,subject,duration_hours,price_tokens,status,escrow_tokens,session_mode,student_request_id,application_id,created_at)
-            VALUES(?,?,NULL,?,?,?,'requested',?,?,?,?,?)''',(g.user['id'],approw['tutor_id'],approw['request_subject'],approw['duration_hours'],price,price,approw['session_mode'],approw['request_id'],application_id,now()))
+        cur=c.execute('''INSERT INTO tutor_sessions(student_id,tutor_id,offer_id,subject,duration_hours,price_tokens,status,escrow_tokens,session_mode,student_request_id,application_id,required_evaluations,required_homeworks,required_presence_percent,additional_criteria,created_at)
+            VALUES(?,?,NULL,?,?,?,'requested',?,?,?,?,?,?,?,?,?)''',(g.user['id'],approw['tutor_id'],approw['request_subject'],approw['duration_hours'],price,price,approw['session_mode'],approw['request_id'],application_id,approw['required_evaluations'],approw['required_homeworks'],approw['required_presence_percent'],approw['additional_criteria'],now()))
         sid=cur.lastrowid
         c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(g.user['id'],-price,'tutor_session_escrow','tutor_session',sid,now()))
         c.execute("UPDATE student_tutor_requests SET selected_session_id=?,updated_at=? WHERE id=? AND selected_application_id=? AND status='selected'",(sid,now(),approw['request_id'],application_id))
@@ -7283,7 +7367,11 @@ def tutor_session_assessment_save(session_id):
     kind=request.form.get('kind','')
     try: slot_no=int(request.form.get('slot_no','1'))
     except ValueError: abort(400)
-    if kind not in ('evaluation','homework') or (kind=='evaluation' and slot_no not in (1,2)) or (kind=='homework' and slot_no!=1): abort(400)
+    if kind not in ('evaluation','homework') or slot_no not in (1,2): abort(400)
+    required_slots=int(row['required_evaluations'] if kind=='evaluation' else row['required_homeworks'])
+    if slot_no>required_slots:
+        flash(f"Cette séance exige {required_slots} ressource(s) de type {'évaluation' if kind=='evaluation' else 'devoir'} selon les critères définis par l’élève. Cette ressource supplémentaire ne peut pas être ajoutée à ce dossier.",'warning')
+        return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
     minimum=setting_int('tutor_session_evaluation_min_questions',5) if kind=='evaluation' else setting_int('tutor_session_homework_min_questions',10)
     title=request.form.get('title','').strip()[:180]; instructions=request.form.get('instructions','').strip()[:2000]
     if len(title)<4 or len(instructions)<10:
@@ -7778,7 +7866,7 @@ def tutor_session_action(session_id):
             changed=c.execute("UPDATE tutor_sessions SET accepted_at=?,scheduled_start_at=?,pedagogical_stage='preparation' WHERE id=? AND status='requested' AND COALESCE(accepted_at,'')=''",(accepted_text,planned_text,session_id))
             if changed.rowcount!=1:
                 c.rollback(); flash('Cette séance a déjà été acceptée. Recharge la page.','warning'); return redirect(url_for('tutor_sessions')+f'#session-{session_id}')
-            append_session_journal(c,session_id,g.user['id'],'system','Séance acceptée et planifiée',f'Le tuteur a accepté la séance et l’a planifiée pour le {planned_text}. Le mini-cours, les deux évaluations et le devoir peuvent être préparés à l’avance. Le chronomètre démarrera seulement lorsque le tuteur lancera la séance à l’heure prévue.')
+            append_session_journal(c,session_id,g.user['id'],'system','Séance acceptée et planifiée',f'Le tuteur a accepté la séance et l’a planifiée pour le {planned_text}. Le mini-cours, {int(row["required_evaluations"] or 0)} évaluation(s) et {int(row["required_homeworks"] or 0)} devoir(s) peuvent être préparés à l’avance. Le chronomètre démarrera seulement lorsque le tuteur lancera la séance à l’heure prévue.')
             create_notification(c,row['student_id'],'tutor_session_accepted','Séance acceptée et programmée',f'Le tuteur a accepté la séance de {row["duration_hours"]} h pour le {planned_text}. La préparation pédagogique est en cours ; le salon synchrone s’ouvrira au lancement.',url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-accepted:{session_id}')
         elif action=='start' and g.user['id']==row['tutor_id'] and row['status']=='requested' and row['accepted_at']:
             planned=_utc_dt(row['scheduled_start_at']); current=datetime.now(timezone.utc)
@@ -7876,34 +7964,71 @@ def tutor_session_action(session_id):
 @roles_required('owner')
 def owner_resolve_tutor_session(session_id):
     c=get_db(); decision=request.form.get('decision'); note=request.form.get('note','').strip()[:500]
+    verify_custom=request.form.get('additional_criteria_verified')=='1'
+    override_requested=request.form.get('override_conditions')=='1'
     if decision not in ('pay_tutor','refund_student'): abort(400)
+    if len(note)<5:
+        flash('Ajoute un motif de décision d’au moins 5 caractères pour conserver une trace d’audit.','danger')
+        return redirect(url_for('owner_commerce')+'#sessions')
     try:
-        c.execute('BEGIN IMMEDIATE'); row=c.execute("SELECT * FROM tutor_sessions WHERE id=? AND status='disputed'",(session_id,)).fetchone()
-        if not row: c.rollback(); flash('Le litige n’est plus ouvert.','warning'); return redirect(url_for('owner_commerce')+'#sessions')
+        c.execute('BEGIN IMMEDIATE')
+        row=c.execute("SELECT * FROM tutor_sessions WHERE id=? AND status IN ('awaiting_confirmation','disputed')",(session_id,)).fetchone()
+        if not row:
+            c.rollback(); flash('Cette séance n’est plus en attente de décision. Un règlement déjà effectué ne peut pas être répété.','warning')
+            return redirect(url_for('owner_commerce')+'#sessions')
         if transaction_is_held(c,'tutor_session',session_id):
-            c.rollback(); flash('Cette séance est bloquée dans Gouvernance & sécurité. Libère le blocage avant de décider.','warning'); return redirect(url_for('owner_governance')+'#transactions')
+            c.rollback(); flash('Cette séance est bloquée dans Gouvernance & sécurité. Libère le blocage avant de décider.','warning')
+            return redirect(url_for('owner_governance')+'#transactions')
+        # Custom/free-text criteria are reviewed by a human; checking the box applies only to this audited decision.
+        missing_requirements=session_pedagogy_check(c,session_id,additional_criteria_verified=verify_custom)
+        confirmations_ok=(row['student_confirm']==1 and row['tutor_confirm']==1)
+        override_used=bool(missing_requirements or not confirmations_ok)
         if decision=='pay_tutor':
             restriction=wallet_restriction(c,row['tutor_id'])
-            if restriction: c.rollback(); flash('Paiement au tuteur interdit : '+restriction,'danger'); return redirect(url_for('owner_governance')+'#transactions')
-            if row['student_confirm'] != 1 or row['tutor_confirm'] != 1:
-                c.rollback(); flash('Paiement interdit : l’élève et le tuteur doivent tous les deux confirmer « Oui ». Pour toute autre combinaison, rembourse l’élève après examen.','danger'); return redirect(url_for('owner_commerce')+'#sessions')
-            missing_requirements=session_pedagogy_check(c,session_id)
-            if missing_requirements:
-                c.rollback(); flash('Paiement impossible : les conditions pédagogiques obligatoires manquent. Seul le remboursement de l’élève est autorisé. Détails : ' + '; '.join(missing_requirements), 'danger'); return redirect(url_for('owner_commerce')+'#sessions')
-            pct=float(setting_value('commercial_commission_percent','0')); commission=min(row['escrow_tokens'],int(round(row['escrow_tokens']*pct/100))); amount=row['escrow_tokens']-commission
+            if restriction:
+                c.rollback(); flash('Paiement au tuteur interdit : '+restriction,'danger')
+                return redirect(url_for('owner_governance')+'#transactions')
+            if override_used and not override_requested:
+                c.rollback()
+                why=[]
+                if not confirmations_ok: why.append('les deux confirmations ne sont pas positives')
+                if missing_requirements: why.append('des critères pédagogiques restent incomplets')
+                flash('Pour payer malgré l’exception, coche « Autoriser malgré les conditions incomplètes » et explique le motif (au moins 10 caractères). État : '+ '; '.join(why)+'.','danger')
+                return redirect(url_for('owner_commerce')+'#sessions')
+            if override_used and len(note)<10:
+                c.rollback(); flash('Le motif d’une dérogation de paiement doit contenir au moins 10 caractères.','danger')
+                return redirect(url_for('owner_commerce')+'#sessions')
+            pct=float(setting_value('commercial_commission_percent','0'))
+            escrow=max(0,int(row['escrow_tokens'] or 0))
+            commission=min(escrow,int(round(escrow*pct/100)))
+            amount=escrow-commission
             c.execute('UPDATE users SET token_balance=token_balance+? WHERE id=?',(amount,row['tutor_id']))
-            if amount: c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(row['tutor_id'],amount,'tutor_session_owner_award','tutor_session',session_id,now()))
-            if commission: record_platform_event(c,f'session-commission:{session_id}','platform_commission_tokens','tutor_session',session_id,row['tutor_id'],commission,commission*setting_int('token_price_fcfa',100),f'Commission validée par le propriétaire sur le litige #{session_id}.')
-            status='settled'; body=f'Après examen, le propriétaire a décidé de payer {amount} jetons au tuteur. {note}'
+            if amount:
+                c.execute('INSERT INTO token_ledger(user_id,amount,reason,reference_type,reference_id,created_at) VALUES(?,?,?,?,?,?)',(row['tutor_id'],amount,'tutor_session_owner_award','tutor_session',session_id,now()))
+            if commission:
+                record_platform_event(c,f'session-commission:{session_id}','platform_commission_tokens','tutor_session',session_id,row['tutor_id'],commission,commission*setting_int('token_price_fcfa',100),f'Commission validée par le propriétaire sur la séance #{session_id}.')
+            status='settled'
+            body=f'Le propriétaire a débloqué {amount} jetons pour le tuteur après examen. {note}'
+            title='Paiement de la séance autorisé par le propriétaire'
         else:
             refund_target=_return_session_escrow(c,row,'décision de remboursement par le propriétaire')
-            status='refunded'; body=('Après examen, le propriétaire a décidé de rembourser la séance. Les jetons ont été rendus à la caisse de ton programme mensuel.' if refund_target=='subscription' else 'Après examen, le propriétaire a décidé de rembourser les jetons à ton portefeuille.') + (f' {note}' if note else '')
-        c.execute("UPDATE tutor_sessions SET status=?,closed_at=?,owner_decision=?,owner_note=? WHERE id=?",(status,now(),decision,note,session_id))
+            status='refunded'
+            body=('Le propriétaire a décidé le remboursement. Les jetons ont été rendus à la caisse de ton programme mensuel.' if refund_target=='subscription' else 'Le propriétaire a décidé le remboursement. Les jetons ont été rendus à ton portefeuille.') + f' Motif : {note}'
+            title='Remboursement de la séance décidé par le propriétaire'
+        if verify_custom and (row['additional_criteria'] or '').strip():
+            c.execute('UPDATE tutor_sessions SET additional_criteria_verified=1 WHERE id=?',(session_id,))
+        c.execute("UPDATE tutor_sessions SET status=?,closed_at=?,owner_decision=?,owner_note=?,owner_override=?,owner_override_reason=? WHERE id=? AND status IN ('awaiting_confirmation','disputed')",
+                  (status,now(),decision,note,int(override_used),note if override_used else '',session_id))
         c.execute("UPDATE tutor_session_reports SET owner_status=?,reviewed_by=?,reviewed_at=?,owner_note=? WHERE session_id=?",('paid' if decision=='pay_tutor' else 'refunded',g.user['id'],now(),note,session_id))
-        append_session_journal(c,session_id,g.user['id'],'system','Litige tranché par le propriétaire',f'Décision : {"paiement du tuteur" if decision=="pay_tutor" else "remboursement de l’élève"}. Motif : {note or "Aucun motif supplémentaire fourni."}')
-        for uid in (row['student_id'],row['tutor_id']): create_notification(c,uid,'tutor_session_owner_decision','Décision du litige',body,url_for('tutor_sessions'),f'tutor-session-owner-decision:{session_id}:{uid}')
-        log_action('tutor_session_dispute_resolved','tutor_session',session_id,f'{decision}; note={note}'); c.commit(); flash('Décision du litige enregistrée.','success')
-    except sqlite3.Error: c.rollback(); flash('Erreur de règlement du litige.','danger')
+        append_session_journal(c,session_id,g.user['id'],'system','Décision de règlement par le propriétaire',
+            f'Décision : {"paiement du tuteur" if decision=="pay_tutor" else "remboursement de l’élève"}. Dérogation aux critères/confirmations : {"oui" if override_used else "non"}. Critères manquants au moment de la décision : {"; ".join(missing_requirements) if missing_requirements else "aucun"}. Motif : {note}')
+        record_platform_event(c,f'tutor-session-owner-settlement:{session_id}', 'tutor_session_'+('payout' if decision=='pay_tutor' else 'refund'), 'tutor_session',session_id,row['tutor_id'] if decision=='pay_tutor' else row['student_id'],tokens_delta=amount if decision=='pay_tutor' else 0,description=f'{title}; override={int(override_used)}; note={note}')
+        for uid in (row['student_id'],row['tutor_id']):
+            create_notification(c,uid,'tutor_session_owner_decision',title,body,url_for('tutor_sessions')+f'#session-{session_id}',f'tutor-session-owner-decision:{session_id}:{uid}')
+        log_action('tutor_session_owner_settlement','tutor_session',session_id,f'{decision}; override={int(override_used)}; missing={" | ".join(missing_requirements)}; note={note}')
+        c.commit(); flash('Décision enregistrée. Le règlement ne peut plus être appliqué une seconde fois.','success')
+    except sqlite3.Error:
+        c.rollback(); flash('Erreur de règlement du litige. Aucun changement n’a été confirmé.','danger')
     return redirect(url_for('owner_commerce')+'#sessions')
 
 @app.route('/teacher/courses/<int:course_id>/permanent-listing', methods=['POST'])

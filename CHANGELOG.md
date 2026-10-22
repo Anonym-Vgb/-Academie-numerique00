@@ -1,3 +1,14 @@
+# 1.5.6 — Critères de séance configurés par l’élève et règlement manuel du propriétaire (version de travail)
+
+- Ajout de critères contractuels par séance : nombre d’évaluations, nombre de devoirs, seuil de présence technique et critères complémentaires en texte libre. Les valeurs sont propagées du formulaire de demande vers la séance issue du marché, de l’offre directe ou du programme mensuel.
+- Le contrôle avant START et le rapport de fin de séance s’appuient sur les quantités choisies pour la séance, au lieu d’exiger toujours deux évaluations et un devoir. Les critères en texte libre requièrent explicitement une vérification du propriétaire.
+- Dans Gestion commerciale, les actions « Payer le tuteur » et « Rembourser l’élève » sont disponibles pour les séances terminées en attente de règlement ou en litige, même si les critères ou confirmations ne sont pas complets. Une dérogation de paiement impose une case de confirmation explicite et un motif renforcé, et chaque décision est auditée. Les gels de portefeuille et de transaction ne sont pas contournés.
+- Les notifications de réservation affichent les exigences propres à la séance, et non des valeurs pédagogiques codées en dur.
+- Vérifications locales : compilation Python, analyse Jinja de 95 gabarits, contrôle de 916 requêtes SQL littérales et test isolé du calcul de conformité avec un exemple de 3 h, 1 évaluation et 1 devoir.
+- Limite : les tests d’intégration Flask et la connexion à la base PostgreSQL de Render n’ont pas pu être exécutés dans l’environnement de préparation ; un test en ligne reste requis.
+
+---
+
 # 1.5.4 — Supervision professionnelle visible des appels en direct (version de travail)
 
 - Nouvelle console propriétaire de supervision en direct : liste actualisée des appels audio/vidéo actifs, mosaïque multi-appels jusqu’à trois fenêtres, mise au premier plan, retrait indépendant et journal opérationnel de métadonnées.

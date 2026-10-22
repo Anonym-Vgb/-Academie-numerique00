@@ -22,7 +22,7 @@
   </div>
   {% endif %}
   {% if s.status=='requested' and current_user.id==s.tutor_id and not s.accepted_at %}
-  <form method="post" action="{{ url_for('tutor_session_action',session_id=s.id) }}" class="session-accept-form"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><label>Programmer le début de la séance<input type="datetime-local" name="scheduled_start_at" value="{{ s.scheduled_start_at[:16] if s.scheduled_start_at else default_session_start }}" min="{{ default_session_start }}" required></label><p class="muted">Après acceptation, tu pourras préparer le mini-cours, les deux évaluations et le devoir à l’avance. Le salon en direct et le chronomètre ne s’ouvriront qu’au bouton START, à l’heure programmée.</p><button class="button primary" name="action" value="accept">Accepter et programmer</button><button class="button danger-button" name="action" value="reject">Refuser et rembourser</button></form>
+  <form method="post" action="{{ url_for('tutor_session_action',session_id=s.id) }}" class="session-accept-form"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><label>Programmer le début de la séance<input type="datetime-local" name="scheduled_start_at" value="{{ s.scheduled_start_at[:16] if s.scheduled_start_at else default_session_start }}" min="{{ default_session_start }}" required></label><p class="muted">Après acceptation, tu pourras préparer le mini-cours et les ressources prévues dans les critères de cette séance. Le salon en direct et le chronomètre ne s’ouvriront qu’au bouton START, à l’heure programmée.</p><button class="button primary" name="action" value="accept">Accepter et programmer</button><button class="button danger-button" name="action" value="reject">Refuser et rembourser</button></form>
   {% elif s.status=='requested' and current_user.id==s.tutor_id and s.accepted_at %}
   <div class="notice success"><strong>Séance acceptée · préparation disponible</strong><span>Début prévu : {{ s.scheduled_start_label or s.scheduled_start_at }}. Prépare les ressources pédagogiques ci-dessous dès maintenant.</span></div>
   {% if s.can_start %}<form method="post" action="{{ url_for('tutor_session_action',session_id=s.id) }}"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button class="button primary" name="action" value="start">▶ START — lancer la séance en direct</button></form>{% else %}<p class="muted">START sera autorisé à l’heure programmée. Tu peux préparer les documents avant.</p>{% endif %}
@@ -40,10 +40,10 @@
   {% elif s.status in ['settled','refunded','cancelled'] %}<p>Résultat : {{ s.owner_decision or s.status }}{% if s.owner_note %}<br>{{ s.owner_note }}{% endif %}</p>{% endif %}
 
   <section class="session-pedagogy panel" aria-label="Cours, devoirs et évaluations de la séance">
-    <div class="section-heading"><div><span class="eyebrow">QUALITÉ PÉDAGOGIQUE</span><h3>Mini-cours, 2 évaluations et 1 devoir</h3><p class="muted">Le tuteur prépare ces ressources dès l’acceptation, avant l’heure de début. Le bot contrôlera leur présence et la navigation dans la page de séance. Le paiement reste bloqué jusqu’au rapport, aux deux confirmations et à la décision du propriétaire.</p></div></div>
+    <div class="section-heading"><div><span class="eyebrow">QUALITÉ PÉDAGOGIQUE</span><h3>Mini-cours, {{ s.required_evaluations }} évaluation(s) et {{ s.required_homeworks }} devoir(s)</h3><p class="muted">Le tuteur prépare ces ressources dès l’acceptation, avant l’heure de début. Le bot contrôlera leur présence et la navigation dans la page de séance. Le paiement reste bloqué jusqu’au rapport, aux deux confirmations et à la décision du propriétaire.</p></div></div>
     {% set pg = pedagogy[s.id] if pedagogy and s.id in pedagogy else none %}
     {% if current_user.id==s.tutor_id and ((s.status=='requested' and s.accepted_at and s.pedagogical_stage=='preparation') or (s.status=='in_progress' and s.pedagogical_stage=='live')) %}
-      <div class="notice"><strong>{% if s.status=='requested' %}Préparation anticipée{% else %}Préparation pendant la séance{% endif %}</strong><span>Les ressources s’enregistrent automatiquement dans le dossier de la séance. Prépare deux évaluations distinctes et un devoir obligatoire.</span></div>
+      <div class="notice"><strong>{% if s.status=='requested' %}Préparation anticipée{% else %}Préparation pendant la séance{% endif %}</strong><span>Les ressources s’enregistrent automatiquement dans le dossier de la séance. Prépare exactement les ressources demandées par l’élève : {{ s.required_evaluations }} évaluation(s) et {{ s.required_homeworks }} devoir(s).</span></div>
       <div class="session-pedagogy-form-grid">
         <details class="panel subpanel" open><summary><strong>1. Préparer le mini-cours</strong></summary>
           <form method="post" action="{{ url_for('tutor_session_lesson_save',session_id=s.id) }}" class="session-pedagogy-form"><input type="hidden" name="_csrf" value="{{ csrf_token() }}">
@@ -54,7 +54,8 @@
             <button class="button primary">Enregistrer le mini-cours</button>
           </form>
         </details>
-        {% for kind,slot_no,label,min_q in [('evaluation',1,'2. Première évaluation',tutor_session_evaluation_min_questions),('evaluation',2,'3. Deuxième évaluation',tutor_session_evaluation_min_questions),('homework',1,'4. Devoir de consolidation',tutor_session_homework_min_questions)] %}
+        {% for kind,slot_no,label,min_q in [('evaluation',1,'Évaluation 1',tutor_session_evaluation_min_questions),('evaluation',2,'Évaluation 2',tutor_session_evaluation_min_questions),('homework',1,'Devoir 1',tutor_session_homework_min_questions),('homework',2,'Devoir 2',tutor_session_homework_min_questions)] %}
+        {% if (kind=='evaluation' and slot_no<=s.required_evaluations) or (kind=='homework' and slot_no<=s.required_homeworks) %}
         {% set a = pg.assessments.get(kind ~ '_' ~ slot_no) if pg else none %}
         <details class="panel subpanel" {% if not a %}open{% endif %}><summary><strong>{{ label }}</strong> {% if a %}<span class="status-pill success">{{ a.questions|length }} questions</span>{% else %}<span class="status-pill">À préparer</span>{% endif %}</summary>
           <p class="muted">Minimum {{ min_q }} questions. Une par ligne : <code>Question | Réponse attendue | Explication de correction</code>. Les réponses attendues restent cachées jusqu’à la fin.</p>
@@ -66,13 +67,15 @@
             <button class="button primary">{{ 'Mettre à jour' if a else 'Enregistrer' }} {{ label|lower }}</button>
           </form>
         </details>
+        {% endif %}
         {% endfor %}
       </div>
     {% elif current_user.id==s.tutor_id and s.pedagogical_stage!='live' and s.lesson_ends_at %}
       <div class="notice"><strong>Créneau terminé : accès au salon fermé</strong><span>Le mini-cours, l’évaluation et le devoir devaient être enregistrés avant la fin. Tu peux suivre l’état de la transaction dans la page des sessions, mais tu ne peux plus modifier le salon.</span></div>
     {% elif current_user.id==s.student_id and s.pedagogical_stage in ['assessment','review'] and pg %}
       {% if pg.lesson %}<article class="session-lesson-content"><span class="status-pill success">Cours déverrouillé</span><h4>{{ pg.lesson.title }}</h4><p><strong>Objectifs :</strong> {{ pg.lesson.objectives }}</p><div class="session-lesson-body">{{ pg.lesson.content }}</div>{% if pg.lesson.examples %}<h5>Exemples corrigés</h5><div class="session-lesson-body">{{ pg.lesson.examples }}</div>{% endif %}</article>{% else %}<div class="notice danger"><strong>Mini-cours manquant</strong><span>Le système ne pourra pas autoriser le paiement du tuteur tant que cette exigence n’est pas satisfaite. Le dossier est signalé au propriétaire.</span></div>{% endif %}
-      {% for kind,slot_no,label in [('evaluation',1,'Première évaluation'),('evaluation',2,'Deuxième évaluation'),('homework',1,'Devoir') ] %}
+      {% for kind,slot_no,label in [('evaluation',1,'Évaluation 1'),('evaluation',2,'Évaluation 2'),('homework',1,'Devoir 1'),('homework',2,'Devoir 2')] %}
+        {% if (kind=='evaluation' and slot_no<=s.required_evaluations) or (kind=='homework' and slot_no<=s.required_homeworks) %}
         {% set a = pg.assessments.get(kind ~ '_' ~ slot_no) %}
         {% if a and a.status=='published' %}
           <article class="session-assessment-card"><h4>{{ label }} — {{ a.title }}</h4><p>{{ a.instructions }}</p>
@@ -82,10 +85,11 @@
           {% else %}
             <form method="post" action="{{ url_for('tutor_session_assessment_submit',session_id=s.id,assessment_id=a.id) }}" class="session-assessment-submit"><input type="hidden" name="_csrf" value="{{ csrf_token() }}">{% for q in a.questions %}<label><strong>{{ loop.index }}. {{ q.prompt }}</strong><textarea name="answer_{{ loop.index0 }}" required minlength="1" maxlength="3000" rows="3" placeholder="Explique ton raisonnement…"></textarea></label>{% endfor %}<button class="button primary">Soumettre toutes mes réponses</button></form>
           {% endif %}</article>
-        {% else %}<div class="notice danger"><strong>{{ label }} non fournie</strong><span>Cette obligation pédagogique manque. Le système bloque le paiement et le propriétaire doit examiner le dossier.</span></div>{% endif %}
+        {% else %}<div class="notice danger"><strong>{{ label }} non fournie</strong><span>Cette obligation pédagogique manque. Le système la signalera au propriétaire pour décision.</span></div>{% endif %}
+        {% endif %}
       {% endfor %}
     {% elif current_user.role=='owner' and pg %}
-      <p class="muted">Dossier de contrôle propriétaire : mini-cours {{ 'présent' if pg.lesson else 'manquant' }}, première évaluation {{ 'présente' if pg.assessments.get('evaluation_1') else 'manquante' }}, deuxième évaluation {{ 'présente' if pg.assessments.get('evaluation_2') else 'manquante' }}, devoir {{ 'présent' if pg.assessments.get('homework_1') else 'manquant' }}. Les conditions restantes sont détaillées dans la bande d’état ci-dessus.</p>
+      <p class="muted">Dossier propriétaire : mini-cours {{ 'présent' if pg.lesson else 'manquant' }}. Critères convenus : {{ s.required_evaluations }} évaluation(s), {{ s.required_homeworks }} devoir(s), présence minimale {{ s.required_presence_percent }} %. Les conditions restantes sont détaillées dans la bande d’état ci-dessus.</p>
     {% elif current_user.id==s.student_id and s.pedagogical_stage=='live' %}
       <p class="muted">Le tuteur prépare ici le cours, l’évaluation et le devoir. Ils seront visibles après la fin du créneau réservé.</p>
     {% else %}<p class="muted">Les ressources pédagogiques ne sont pas encore disponibles.</p>{% endif %}
