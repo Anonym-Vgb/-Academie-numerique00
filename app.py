@@ -2840,7 +2840,12 @@ def safe_redirect_target(target):
 @app.route('/')
 def index():
     if g.user and g.user['status'] == 'approved': return redirect(url_for('dashboard'))
-    return render_template('landing.html')
+    try:
+        featured = _tutor_directory_query('', '', 'note', 1, per_page=3)['tutors']
+    except Exception:
+        app.logger.exception('Aperçu des professeurs indisponible sur la page d’accueil')
+        featured = []
+    return render_template('landing.html', featured_tutors=featured)
 
 def _owner_pin_ip_key():
     # A keyed digest avoids storing the raw network address for this extra abuse-control table.
@@ -6104,12 +6109,64 @@ def tutor_profile():
     documents=c.execute('SELECT status,submitted_at,review_note FROM tutor_private_documents WHERE tutor_id=?',(g.user['id'],)).fetchone()
     return render_template('tutor_profile.html',profile=row,documents=documents)
 
+TUTOR_SORTS = {'note': 'Mieux notés', 'nouveau': 'Plus récents', 'nom': 'Ordre alphabétique'}
+TUTOR_PUBLIC_PAGE_SIZE = 12
+
+def _fold_text(value):
+    """Lowercase and strip accents so that « mathematiques » finds « Mathématiques »."""
+    import unicodedata
+    decomposed = unicodedata.normalize('NFKD', str(value or '').casefold())
+    return ''.join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+def _split_subjects(text):
+    labels, seen = [], set()
+    for part in re.split(r'[,;/\n•·|]+', text or ''):
+        label = part.strip(' .-–—')
+        key = _fold_text(label)
+        if 2 <= len(label) <= 40 and key not in seen:
+            seen.add(key); labels.append(label)
+    return labels
+
+def _tutor_directory_query(q='', matiere='', tri='note', page=1, per_page=TUTOR_PUBLIC_PAGE_SIZE):
+    """Approved tutors only, filtered/sorted in Python (profiles are few and free-text)."""
+    rows = get_db().execute("SELECT p.*,u.display_name,COALESCE((SELECT AVG(rating) FROM tutor_ratings r WHERE r.tutor_id=u.id),0) AS avg_rating,(SELECT COUNT(*) FROM tutor_ratings r WHERE r.tutor_id=u.id) AS rating_count FROM tutor_profiles p JOIN users u ON u.id=p.user_id WHERE p.status='approved' AND u.status='approved'").fetchall()
+    counts, labels = {}, {}
+    for row in rows:
+        for label in _split_subjects(row['subjects']):
+            key = _fold_text(label); counts[key] = counts.get(key, 0) + 1; labels.setdefault(key, label)
+    chips = [labels[k] for k in sorted(counts, key=lambda k: (-counts[k], k))[:12]]
+    needle, subject = _fold_text(q).strip(), _fold_text(matiere).strip()
+    selected = []
+    for row in rows:
+        if subject and subject not in _fold_text(row['subjects']): continue
+        if needle and needle not in _fold_text(' '.join((row['display_name'] or '', row['headline'] or '', row['subjects'] or '', row['bio'] or ''))): continue
+        selected.append(row)
+    if tri == 'nom': selected.sort(key=lambda r: _fold_text(r['display_name']))
+    elif tri == 'nouveau': selected.sort(key=lambda r: r['updated_at'] or '', reverse=True)
+    else: selected.sort(key=lambda r: (-float(r['avg_rating'] or 0), -int(r['rating_count'] or 0), _fold_text(r['display_name'])))
+    total = len(selected); pages = max(1, math.ceil(total / per_page)); page = min(max(1, page), pages)
+    return {'tutors': selected[(page - 1) * per_page: page * per_page], 'total': total, 'chips': chips, 'page': page, 'pages': pages}
+
+def _tutor_filter_args():
+    tri = request.args.get('tri', 'note')
+    try: page = int(request.args.get('page', '1'))
+    except ValueError: page = 1
+    return request.args.get('q', '').strip()[:80], request.args.get('matiere', '').strip()[:40], tri if tri in TUTOR_SORTS else 'note', page
+
+@app.route('/professeurs')
+def public_tutors():
+    """Public catalogue: only validated profiles, and only the fields tutors wrote for display."""
+    q, matiere, tri, page = _tutor_filter_args()
+    data = _tutor_directory_query(q, matiere, tri, page)
+    return render_template('public_tutors.html', q=q, matiere=matiere, tri=tri, sorts=TUTOR_SORTS, **data)
+
 @app.route('/tutors')
 @login_required
 def tutors_directory():
-    rows=get_db().execute("SELECT p.*,u.display_name,COALESCE((SELECT AVG(rating) FROM tutor_ratings r WHERE r.tutor_id=u.id),0) AS avg_rating,(SELECT COUNT(*) FROM tutor_ratings r WHERE r.tutor_id=u.id) AS rating_count FROM tutor_profiles p JOIN users u ON u.id=p.user_id WHERE p.status='approved' AND u.status='approved' ORDER BY avg_rating DESC,u.display_name").fetchall()
+    q, matiere, tri, page = _tutor_filter_args()
+    data = _tutor_directory_query(q, matiere, tri, page, per_page=100)
     mine={r['tutor_id']:r for r in get_db().execute('SELECT tutor_id,rating,review FROM tutor_ratings WHERE reviewer_id=?',(g.user['id'],)).fetchall()}
-    return render_template('tutors.html',tutors=rows,my_ratings=mine)
+    return render_template('tutors.html',my_ratings=mine,q=q,matiere=matiere,tri=tri,sorts=TUTOR_SORTS,**data)
 
 @app.route('/tutors/<int:user_id>/rate',methods=['POST'])
 @login_required
